@@ -67,6 +67,15 @@ class JnsOrderPaymentsManager
             return;
         }
         $p = self::pfx();
+        // Adopt unprefixed ledger/plugin tables left by a pre-fix build.
+        if ($p !== '') {
+            foreach (['so_payments','so_refunds','so_payment_types','so_purchase_orders','jns_order_payments_audit','jns_order_payments_settings'] as $name) {
+                $prefixed = self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $p . $name) . "'");
+                if (!$prefixed->EOF) continue;
+                $legacy = self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $name) . "'");
+                if (!$legacy->EOF) self::q("RENAME TABLE `" . $name . "` TO `" . $p . $name . "`");
+            }
+        }
         $tables = [
             // Ledger tables (created only if the store does not already have them).
             "CREATE TABLE IF NOT EXISTS {$p}so_payments (payment_id INT AUTO_INCREMENT PRIMARY KEY, orders_id INT NOT NULL DEFAULT 0, payment_number VARCHAR(32) DEFAULT '', payment_name VARCHAR(40) DEFAULT '', payment_amount DECIMAL(14,2) NOT NULL DEFAULT 0, payment_type VARCHAR(20) DEFAULT '', date_posted DATETIME NULL, last_modified DATETIME NULL, purchase_order_id INT NOT NULL DEFAULT 0, KEY idx_orders (orders_id)) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
@@ -79,6 +88,32 @@ class JnsOrderPaymentsManager
         ];
         foreach ($tables as $sql) {
             self::q($sql);
+        }
+        // A pre-existing Super Orders install may lack columns this plugin
+        // writes; add any that are missing instead of failing on insert.
+        $expectedColumns = [
+            'so_payments' => ['orders_id' => "INT NOT NULL DEFAULT 0", 'payment_number' => "VARCHAR(32) DEFAULT ''",
+                'payment_name' => "VARCHAR(40) DEFAULT ''", 'payment_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0",
+                'payment_type' => "VARCHAR(20) DEFAULT ''", 'date_posted' => "DATETIME NULL",
+                'last_modified' => "DATETIME NULL", 'purchase_order_id' => "INT NOT NULL DEFAULT 0"],
+            'so_refunds' => ['payment_id' => "INT NOT NULL DEFAULT 0", 'orders_id' => "INT NOT NULL DEFAULT 0",
+                'refund_number' => "VARCHAR(32) DEFAULT ''", 'refund_name' => "VARCHAR(40) DEFAULT ''",
+                'refund_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0", 'refund_type' => "VARCHAR(20) DEFAULT ''",
+                'date_posted' => "DATETIME NULL", 'last_modified' => "DATETIME NULL"],
+            'so_payment_types' => ['language_id' => "INT NOT NULL DEFAULT 1",
+                'payment_type_code' => "VARCHAR(4) DEFAULT ''", 'payment_type_full' => "VARCHAR(20) DEFAULT ''"],
+            'so_purchase_orders' => ['orders_id' => "INT NOT NULL DEFAULT 0",
+                'po_number' => "VARCHAR(32) DEFAULT ''", 'date_posted' => "DATETIME NULL", 'last_modified' => "DATETIME NULL"],
+        ];
+        foreach ($expectedColumns as $table => $columns) {
+            $existing = [];
+            $cq = self::q("SHOW COLUMNS FROM {$p}{$table}");
+            while (!$cq->EOF) { $existing[] = $cq->fields['Field']; $cq->MoveNext(); }
+            foreach ($columns as $column => $definition) {
+                if (!in_array($column, $existing, true)) {
+                    self::q("ALTER TABLE {$p}{$table} ADD {$column} {$definition}");
+                }
+            }
         }
         // orders.balance_due column (present on Super Orders stores).
         $col = self::q("SHOW COLUMNS FROM " . TABLE_ORDERS . " LIKE 'balance_due'");
@@ -102,13 +137,25 @@ class JnsOrderPaymentsManager
             'record_profiles' => '1',       // admin profiles allowed to record payments
             'restricted_profiles' => '1',   // profiles allowed refunds/adjustments/deletes
             'receipt_default' => '0',       // receipt email checkbox pre-ticked?
-            'status_processing_id' => '2',  // offered while a balance remains
-            'status_completed_id' => '5',   // offered only when balance reaches zero
+            // Status ids are resolved by name below (ids differ per store).
+            'status_processing_id' => (string)self::statusIdByName(['Processing'], 2),
+            'status_completed_id' => (string)self::statusIdByName(['Completed', 'Delivered', 'Shipped'], 0),
         ];
         foreach ($seeds as $k => $v) {
             self::q("INSERT IGNORE INTO {$p}jns_order_payments_settings (setting_key, setting_value) VALUES (" . self::sqlStr($k) . ", " . self::sqlStr($v) . ")");
         }
         self::$schemaReady = true;
+    }
+
+    /** Orders-status id for the first matching status name, else $fallback. */
+    private static function statusIdByName(array $names, $fallback)
+    {
+        $quoted = implode(',', array_map(function ($n) {
+            return "'" . str_replace("'", "''", strtolower($n)) . "'";
+        }, $names));
+        $r = self::q("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS
+            . " WHERE LOWER(orders_status_name) IN (" . $quoted . ") ORDER BY orders_status_id LIMIT 1");
+        return $r->EOF ? (int)$fallback : (int)$r->fields['orders_status_id'];
     }
 
     public static function setting($key, $default = '')
