@@ -8,10 +8,11 @@
  * Record Refund forms.
  *
  * Ledger compatibility: payments and refunds are written to the
- * long-standing so_payments / so_refunds tables (Super Orders), so
- * existing rows, reports and balance calculations keep working.
- * Amount applied = all so_payments (including purchase-order
- * payments) minus all so_refunds; balance due = order total minus
+ * zenx_order_payments / zenx_order_refunds tables. On upgrade from
+ * a Super Orders store, existing so_* ledger rows are copied over
+ * (old tables are left in place, never dropped).
+ * Amount applied = all zenx_order_payments (including purchase-order
+ * payments) minus all zenx_order_refunds; balance due = order total minus
  * amount applied, stored back to orders.balance_due immediately.
  * Order totals are never changed by this plugin.
  *
@@ -67,53 +68,37 @@ class JnsOrderPaymentsManager
             return;
         }
         $p = self::pfx();
-        // Adopt unprefixed ledger/plugin tables left by a pre-fix build.
-        if ($p !== '') {
-            foreach (['so_payments','so_refunds','so_payment_types','so_purchase_orders','jns_order_payments_audit','jns_order_payments_settings'] as $name) {
-                $prefixed = self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $p . $name) . "'");
-                if (!$prefixed->EOF) continue;
-                $legacy = self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $name) . "'");
-                if (!$legacy->EOF) self::q("RENAME TABLE `" . $name . "` TO `" . $p . $name . "`");
+        // Upgrade: copy legacy Super Orders ledger tables into zenx_ tables.
+        // Old so_* tables are left in place (never dropped by this plugin).
+        $ledgerMap = [
+            'so_payments' => 'zenx_order_payments',
+            'so_refunds' => 'zenx_order_refunds',
+            'so_payment_types' => 'zenx_payment_types',
+            'so_purchase_orders' => 'zenx_purchase_orders',
+        ];
+        foreach ($ledgerMap as $legacy => $current) {
+            $curExists = !self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $p . $current) . "'")->EOF;
+            if ($curExists) {
+                continue;
+            }
+            $legExists = !self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $p . $legacy) . "'")->EOF;
+            if ($legExists) {
+                self::q("CREATE TABLE {$p}{$current} LIKE {$p}{$legacy}");
+                self::q("INSERT INTO {$p}{$current} SELECT * FROM {$p}{$legacy}");
             }
         }
         $tables = [
             // Ledger tables (created only if the store does not already have them).
-            "CREATE TABLE IF NOT EXISTS {$p}so_payments (payment_id INT AUTO_INCREMENT PRIMARY KEY, orders_id INT NOT NULL DEFAULT 0, payment_number VARCHAR(32) DEFAULT '', payment_name VARCHAR(40) DEFAULT '', payment_amount DECIMAL(14,2) NOT NULL DEFAULT 0, payment_type VARCHAR(20) DEFAULT '', date_posted DATETIME NULL, last_modified DATETIME NULL, purchase_order_id INT NOT NULL DEFAULT 0, KEY idx_orders (orders_id)) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
-            "CREATE TABLE IF NOT EXISTS {$p}so_refunds (refund_id INT AUTO_INCREMENT PRIMARY KEY, payment_id INT NOT NULL DEFAULT 0, orders_id INT NOT NULL DEFAULT 0, refund_number VARCHAR(32) DEFAULT '', refund_name VARCHAR(40) DEFAULT '', refund_amount DECIMAL(14,2) NOT NULL DEFAULT 0, refund_type VARCHAR(20) DEFAULT '', date_posted DATETIME NULL, last_modified DATETIME NULL, KEY idx_orders (orders_id)) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
-            "CREATE TABLE IF NOT EXISTS {$p}so_payment_types (payment_type_id INT AUTO_INCREMENT PRIMARY KEY, language_id INT NOT NULL DEFAULT 1, payment_type_code VARCHAR(4) DEFAULT '', payment_type_full VARCHAR(20) DEFAULT '') ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
-            "CREATE TABLE IF NOT EXISTS {$p}so_purchase_orders (purchase_order_id INT AUTO_INCREMENT PRIMARY KEY, orders_id INT NOT NULL DEFAULT 0, po_number VARCHAR(32) DEFAULT '', date_posted DATETIME NULL, last_modified DATETIME NULL) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS {$p}zenx_order_payments (payment_id INT AUTO_INCREMENT PRIMARY KEY, orders_id INT NOT NULL DEFAULT 0, payment_number VARCHAR(32) DEFAULT '', payment_name VARCHAR(40) DEFAULT '', payment_amount DECIMAL(14,2) NOT NULL DEFAULT 0, payment_type VARCHAR(20) DEFAULT '', date_posted DATETIME NULL, last_modified DATETIME NULL, purchase_order_id INT NOT NULL DEFAULT 0, KEY idx_orders (orders_id)) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS {$p}zenx_order_refunds (refund_id INT AUTO_INCREMENT PRIMARY KEY, payment_id INT NOT NULL DEFAULT 0, orders_id INT NOT NULL DEFAULT 0, refund_number VARCHAR(32) DEFAULT '', refund_name VARCHAR(40) DEFAULT '', refund_amount DECIMAL(14,2) NOT NULL DEFAULT 0, refund_type VARCHAR(20) DEFAULT '', date_posted DATETIME NULL, last_modified DATETIME NULL, KEY idx_orders (orders_id)) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS {$p}zenx_payment_types (payment_type_id INT AUTO_INCREMENT PRIMARY KEY, language_id INT NOT NULL DEFAULT 1, payment_type_code VARCHAR(4) DEFAULT '', payment_type_full VARCHAR(20) DEFAULT '') ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS {$p}zenx_purchase_orders (purchase_order_id INT AUTO_INCREMENT PRIMARY KEY, orders_id INT NOT NULL DEFAULT 0, po_number VARCHAR(32) DEFAULT '', date_posted DATETIME NULL, last_modified DATETIME NULL) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
             // Append-only audit + idempotency (unique key blocks double-submit).
             "CREATE TABLE IF NOT EXISTS {$p}jns_order_payments_audit (audit_id INT AUTO_INCREMENT PRIMARY KEY, orders_id INT NOT NULL DEFAULT 0, admin_id INT NOT NULL DEFAULT 0, admin_name VARCHAR(100) DEFAULT '', action VARCHAR(40) NOT NULL, tender VARCHAR(30) DEFAULT '', amount DECIMAL(14,2) NOT NULL DEFAULT 0, reference VARCHAR(64) DEFAULT '', balance_before DECIMAL(14,2) NOT NULL DEFAULT 0, balance_after DECIMAL(14,2) NOT NULL DEFAULT 0, detail TEXT, idempotency_key VARCHAR(64) DEFAULT NULL, created_at DATETIME NULL, UNIQUE KEY uq_idempotency (idempotency_key), KEY idx_orders (orders_id), KEY idx_created (created_at)) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
             "CREATE TABLE IF NOT EXISTS {$p}jns_order_payments_settings (setting_key VARCHAR(120) PRIMARY KEY, setting_value TEXT) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4",
         ];
         foreach ($tables as $sql) {
             self::q($sql);
-        }
-        // A pre-existing Super Orders install may lack columns this plugin
-        // writes; add any that are missing instead of failing on insert.
-        $expectedColumns = [
-            'so_payments' => ['orders_id' => "INT NOT NULL DEFAULT 0", 'payment_number' => "VARCHAR(32) DEFAULT ''",
-                'payment_name' => "VARCHAR(40) DEFAULT ''", 'payment_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0",
-                'payment_type' => "VARCHAR(20) DEFAULT ''", 'date_posted' => "DATETIME NULL",
-                'last_modified' => "DATETIME NULL", 'purchase_order_id' => "INT NOT NULL DEFAULT 0"],
-            'so_refunds' => ['payment_id' => "INT NOT NULL DEFAULT 0", 'orders_id' => "INT NOT NULL DEFAULT 0",
-                'refund_number' => "VARCHAR(32) DEFAULT ''", 'refund_name' => "VARCHAR(40) DEFAULT ''",
-                'refund_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0", 'refund_type' => "VARCHAR(20) DEFAULT ''",
-                'date_posted' => "DATETIME NULL", 'last_modified' => "DATETIME NULL"],
-            'so_payment_types' => ['language_id' => "INT NOT NULL DEFAULT 1",
-                'payment_type_code' => "VARCHAR(4) DEFAULT ''", 'payment_type_full' => "VARCHAR(20) DEFAULT ''"],
-            'so_purchase_orders' => ['orders_id' => "INT NOT NULL DEFAULT 0",
-                'po_number' => "VARCHAR(32) DEFAULT ''", 'date_posted' => "DATETIME NULL", 'last_modified' => "DATETIME NULL"],
-        ];
-        foreach ($expectedColumns as $table => $columns) {
-            $existing = [];
-            $cq = self::q("SHOW COLUMNS FROM {$p}{$table}");
-            while (!$cq->EOF) { $existing[] = $cq->fields['Field']; $cq->MoveNext(); }
-            foreach ($columns as $column => $definition) {
-                if (!in_array($column, $existing, true)) {
-                    self::q("ALTER TABLE {$p}{$table} ADD {$column} {$definition}");
-                }
-            }
         }
         // orders.balance_due column (present on Super Orders stores).
         $col = self::q("SHOW COLUMNS FROM " . TABLE_ORDERS . " LIKE 'balance_due'");
@@ -128,34 +113,22 @@ class JnsOrderPaymentsManager
             'GC' => 'Gift Certificate', 'ADJ' => 'Adjustment',
         ];
         foreach ($seedTypes as $code => $full) {
-            $exists = self::q("SELECT payment_type_id FROM {$p}so_payment_types WHERE payment_type_full = " . self::sqlStr($full) . " LIMIT 1");
+            $exists = self::q("SELECT payment_type_id FROM {$p}zenx_payment_types WHERE payment_type_full = " . self::sqlStr($full) . " LIMIT 1");
             if ($exists->EOF) {
-                self::q("INSERT INTO {$p}so_payment_types (language_id, payment_type_code, payment_type_full) VALUES (1, " . self::sqlStr($code) . ", " . self::sqlStr($full) . ")");
+                self::q("INSERT INTO {$p}zenx_payment_types (language_id, payment_type_code, payment_type_full) VALUES (1, " . self::sqlStr($code) . ", " . self::sqlStr($full) . ")");
             }
         }
         $seeds = [
             'record_profiles' => '1',       // admin profiles allowed to record payments
             'restricted_profiles' => '1',   // profiles allowed refunds/adjustments/deletes
             'receipt_default' => '0',       // receipt email checkbox pre-ticked?
-            // Status ids are resolved by name below (ids differ per store).
-            'status_processing_id' => (string)self::statusIdByName(['Processing'], 2),
-            'status_completed_id' => (string)self::statusIdByName(['Completed', 'Delivered', 'Shipped'], 0),
+            'status_processing_id' => '2',  // offered while a balance remains
+            'status_completed_id' => '5',   // offered only when balance reaches zero
         ];
         foreach ($seeds as $k => $v) {
             self::q("INSERT IGNORE INTO {$p}jns_order_payments_settings (setting_key, setting_value) VALUES (" . self::sqlStr($k) . ", " . self::sqlStr($v) . ")");
         }
         self::$schemaReady = true;
-    }
-
-    /** Orders-status id for the first matching status name, else $fallback. */
-    private static function statusIdByName(array $names, $fallback)
-    {
-        $quoted = implode(',', array_map(function ($n) {
-            return "'" . str_replace("'", "''", strtolower($n)) . "'";
-        }, $names));
-        $r = self::q("SELECT orders_status_id FROM " . TABLE_ORDERS_STATUS
-            . " WHERE LOWER(orders_status_name) IN (" . $quoted . ") ORDER BY orders_status_id LIMIT 1");
-        return $r->EOF ? (int)$fallback : (int)$r->fields['orders_status_id'];
     }
 
     public static function setting($key, $default = '')
@@ -218,13 +191,13 @@ class JnsOrderPaymentsManager
             return null;
         }
         $payments = [];
-        $r = self::q("SELECT * FROM {$p}so_payments WHERE orders_id = $ordersId ORDER BY date_posted, payment_id");
+        $r = self::q("SELECT * FROM {$p}zenx_order_payments WHERE orders_id = $ordersId ORDER BY date_posted, payment_id");
         while (!$r->EOF) {
             $payments[] = $r->fields;
             $r->MoveNext();
         }
         $refunds = [];
-        $r = self::q("SELECT * FROM {$p}so_refunds WHERE orders_id = $ordersId ORDER BY date_posted, refund_id");
+        $r = self::q("SELECT * FROM {$p}zenx_order_refunds WHERE orders_id = $ordersId ORDER BY date_posted, refund_id");
         while (!$r->EOF) {
             $refunds[] = $r->fields;
             $r->MoveNext();
@@ -347,11 +320,11 @@ class JnsOrderPaymentsManager
         }
         $p = self::pfx();
         if ($isRefund) {
-            self::q("INSERT INTO {$p}so_refunds (payment_id, orders_id, refund_number, refund_name, refund_amount, refund_type, date_posted, last_modified)
+            self::q("INSERT INTO {$p}zenx_order_refunds (payment_id, orders_id, refund_number, refund_name, refund_amount, refund_type, date_posted, last_modified)
                      VALUES (0, $ordersId, " . self::sqlStr($ledgerNumber) . ", " . self::sqlStr($name) . ", "
                      . number_format($amount, 2, '.', '') . ", " . self::sqlStr(substr($tender, 0, 20)) . ", NOW(), NOW())");
         } else {
-            self::q("INSERT INTO {$p}so_payments (orders_id, payment_number, payment_name, payment_amount, payment_type, date_posted, last_modified, purchase_order_id)
+            self::q("INSERT INTO {$p}zenx_order_payments (orders_id, payment_number, payment_name, payment_amount, payment_type, date_posted, last_modified, purchase_order_id)
                      VALUES ($ordersId, " . self::sqlStr($ledgerNumber) . ", " . self::sqlStr($name) . ", "
                      . number_format($amount, 2, '.', '') . ", " . self::sqlStr(substr($tender, 0, 20)) . ", NOW(), NOW(), 0)");
         }
@@ -417,21 +390,21 @@ class JnsOrderPaymentsManager
         }
         $p = self::pfx();
         if ($kind === 'refund') {
-            $r = self::q("SELECT * FROM {$p}so_refunds WHERE refund_id = $rowId AND orders_id = $ordersId LIMIT 1");
+            $r = self::q("SELECT * FROM {$p}zenx_order_refunds WHERE refund_id = $rowId AND orders_id = $ordersId LIMIT 1");
             if ($r->EOF) {
                 return ['ok' => false, 'message' => 'Refund row not found.', 'balance' => null];
             }
             $detail = 'Deleted refund #' . $rowId . ' $' . $r->fields['refund_amount'] . ' ' . $r->fields['refund_type'] . ' ' . $r->fields['refund_number'];
-            self::q("DELETE FROM {$p}so_refunds WHERE refund_id = $rowId AND orders_id = $ordersId");
+            self::q("DELETE FROM {$p}zenx_order_refunds WHERE refund_id = $rowId AND orders_id = $ordersId");
             $amount = (float)$r->fields['refund_amount'];
             $tender = (string)$r->fields['refund_type'];
         } else {
-            $r = self::q("SELECT * FROM {$p}so_payments WHERE payment_id = $rowId AND orders_id = $ordersId LIMIT 1");
+            $r = self::q("SELECT * FROM {$p}zenx_order_payments WHERE payment_id = $rowId AND orders_id = $ordersId LIMIT 1");
             if ($r->EOF) {
                 return ['ok' => false, 'message' => 'Payment row not found.', 'balance' => null];
             }
             $detail = 'Deleted payment #' . $rowId . ' $' . $r->fields['payment_amount'] . ' ' . $r->fields['payment_type'] . ' ' . $r->fields['payment_number'];
-            self::q("DELETE FROM {$p}so_payments WHERE payment_id = $rowId AND orders_id = $ordersId");
+            self::q("DELETE FROM {$p}zenx_order_payments WHERE payment_id = $rowId AND orders_id = $ordersId");
             $amount = (float)$r->fields['payment_amount'];
             $tender = (string)$r->fields['payment_type'];
         }
@@ -440,27 +413,259 @@ class JnsOrderPaymentsManager
         return ['ok' => true, 'message' => $detail . '. Balance due now $' . number_format($after, 2) . '.', 'balance' => $after];
     }
 
+
+    /** Address block (HTML) from an order row prefix: customers_/billing_/delivery_. */
+    private static function receiptAddress(array $o, $prefix)
+    {
+        $lines = [];
+        foreach (['name', 'company', 'street_address', 'suburb'] as $k) {
+            $v = trim((string)($o[$prefix . $k] ?? ''));
+            if ($v !== '') $lines[] = self::e($v);
+        }
+        $city = trim((string)($o[$prefix . 'city'] ?? ''));
+        $state = trim((string)($o[$prefix . 'state'] ?? ''));
+        $zip = trim((string)($o[$prefix . 'postcode'] ?? ''));
+        $csz = trim($city . ($state !== '' ? ', ' . $state : '') . ' ' . $zip);
+        if ($csz !== '') $lines[] = self::e($csz);
+        $country = trim((string)($o[$prefix . 'country'] ?? ''));
+        if ($country !== '' && strcasecmp($country, 'United States') !== 0) $lines[] = self::e($country);
+        return implode('<br>', $lines);
+    }
+
+    private static function receiptQty($q)
+    {
+        $q = (float)$q;
+        return rtrim(rtrim(number_format($q, 2, '.', ''), '0'), '.');
+    }
+
+    /**
+     * Build the JNS sales receipt for an order.
+     * Returns ['subject'=>, 'text'=>, 'html'=>fragment, 'order'=>row, 'summary'=>]
+     * or null when the order does not exist. $paymentNote is an optional
+     * "payment just received" line (used by the Record Payment checkbox).
+     */
+    public static function buildSalesReceipt($ordersId, $paymentNote = '')
+    {
+        self::ensureSchema();
+        $ordersId = (int)$ordersId;
+        $summary = self::summary($ordersId);
+        if ($summary === null) {
+            return null;
+        }
+        $r = self::q("SELECT * FROM " . TABLE_ORDERS . " WHERE orders_id = $ordersId LIMIT 1");
+        $o = $r->fields;
+        $store = defined('STORE_NAME') ? STORE_NAME : 'JNS Flooring and Supplies';
+        $storeAddress = defined('STORE_NAME_ADDRESS') ? trim(strip_tags(str_replace(['<br>', '<br/>', '<br />'], "
+", STORE_NAME_ADDRESS))) : '';
+        $datePurchased = !empty($o['date_purchased']) ? date('F j, Y', strtotime($o['date_purchased'])) : '';
+        $balance = $summary['balance'];
+        $paidInFull = $balance <= 0.004;
+
+        // Items
+        $itemsHtml = '';
+        $itemsText = '';
+        $pr = self::q("SELECT * FROM " . TABLE_ORDERS_PRODUCTS . " WHERE orders_id = $ordersId ORDER BY orders_products_id");
+        while (!$pr->EOF) {
+            $it = $pr->fields;
+            $qty = (float)$it['products_quantity'];
+            $line = round((float)$it['final_price'] * $qty + (float)$it['onetime_charges'], 2);
+            $attrs = [];
+            $ar = self::q("SELECT products_options, products_options_values FROM " . TABLE_ORDERS_PRODUCTS_ATTRIBUTES
+                . " WHERE orders_id = $ordersId AND orders_products_id = " . (int)$it['orders_products_id'] . " ORDER BY orders_products_attributes_id");
+            while (!$ar->EOF) {
+                $attrs[] = trim($ar->fields['products_options'] . ': ' . $ar->fields['products_options_values']);
+                $ar->MoveNext();
+            }
+            $model = trim((string)$it['products_model']);
+            $itemsHtml .= '<tr>'
+                . '<td style="padding:8px 6px;border-bottom:1px solid #e3ebf3;vertical-align:top">'
+                . '<strong>' . self::e($it['products_name']) . '</strong>'
+                . ($model !== '' ? '<br><span style="color:#5a6b7a;font-size:12px">Model: ' . self::e($model) . '</span>' : '')
+                . ($attrs ? '<br><span style="color:#5a6b7a;font-size:12px">' . self::e(implode('; ', $attrs)) . '</span>' : '')
+                . '</td>'
+                . '<td style="padding:8px 6px;border-bottom:1px solid #e3ebf3;text-align:center;vertical-align:top">' . self::receiptQty($qty) . '</td>'
+                . '<td style="padding:8px 6px;border-bottom:1px solid #e3ebf3;text-align:right;vertical-align:top">' . self::money($it['final_price']) . '</td>'
+                . '<td style="padding:8px 6px;border-bottom:1px solid #e3ebf3;text-align:right;vertical-align:top"><strong>' . self::money($line) . '</strong></td></tr>';
+            $itemsText .= self::receiptQty($qty) . ' x ' . $it['products_name']
+                . ($model !== '' ? ' (' . $model . ')' : '')
+                . ($attrs ? ' [' . implode('; ', $attrs) . ']' : '')
+                . ' @ ' . self::money($it['final_price']) . ' = ' . self::money($line) . "
+";
+            $pr->MoveNext();
+        }
+
+        // Order totals (subtotal, shipping, tax, discounts, total...)
+        $totalsHtml = '';
+        $totalsText = '';
+        $tr = self::q("SELECT title, text, value, class FROM " . TABLE_ORDERS_TOTAL . " WHERE orders_id = $ordersId ORDER BY sort_order, orders_total_id");
+        while (!$tr->EOF) {
+            $title = trim(strip_tags((string)$tr->fields['title']));
+            $text = trim(strip_tags((string)$tr->fields['text']));
+            if ($text === '') $text = self::money($tr->fields['value']);
+            $isTotal = ($tr->fields['class'] === 'ot_total');
+            $style = 'padding:5px 6px;text-align:right' . ($isTotal ? ';border-top:2px solid #1769c2;font-size:16px' : '');
+            $totalsHtml .= '<tr><td style="' . $style . '">' . ($isTotal ? '<strong>' : '') . self::e($title) . ($isTotal ? '</strong>' : '') . '</td>'
+                . '<td style="' . $style . ';width:130px">' . ($isTotal ? '<strong>' : '') . self::e($text) . ($isTotal ? '</strong>' : '') . '</td></tr>';
+            $totalsText .= $title . ' ' . $text . "
+";
+            $tr->MoveNext();
+        }
+
+        // Payments recorded
+        $payHtml = '';
+        $payText = '';
+        foreach ($summary['payments'] as $pay) {
+            $when = !empty($pay['date_posted']) ? date('M j, Y', strtotime($pay['date_posted'])) : '';
+            $label = trim($pay['payment_type'] . ($pay['payment_number'] !== '' ? ' ' . $pay['payment_number'] : ''));
+            $payHtml .= '<tr><td style="padding:5px 6px">' . self::e($when) . '</td><td style="padding:5px 6px">' . self::e($label) . '</td>'
+                . '<td style="padding:5px 6px;text-align:right">' . self::money($pay['payment_amount']) . '</td></tr>';
+            $payText .= $when . '  ' . $label . '  ' . self::money($pay['payment_amount']) . "
+";
+        }
+        foreach ($summary['refunds'] as $ref) {
+            $when = !empty($ref['date_posted']) ? date('M j, Y', strtotime($ref['date_posted'])) : '';
+            $label = 'Refund — ' . trim($ref['refund_type'] . ($ref['refund_number'] !== '' ? ' ' . $ref['refund_number'] : ''));
+            $payHtml .= '<tr><td style="padding:5px 6px">' . self::e($when) . '</td><td style="padding:5px 6px">' . self::e($label) . '</td>'
+                . '<td style="padding:5px 6px;text-align:right">-' . self::money($ref['refund_amount']) . '</td></tr>';
+            $payText .= $when . '  ' . $label . '  -' . self::money($ref['refund_amount']) . "
+";
+        }
+        if ($payHtml === '') {
+            $payHtml = '<tr><td colspan="3" style="padding:5px 6px;color:#5a6b7a">No payments recorded yet.</td></tr>';
+            $payText = "No payments recorded yet.
+";
+        }
+
+        $badge = $paidInFull
+            ? '<span style="display:inline-block;background:#1b6e2a;color:#fff;font-weight:bold;padding:4px 12px;border-radius:4px">PAID IN FULL</span>'
+            : '<span style="display:inline-block;background:#b00020;color:#fff;font-weight:bold;padding:4px 12px;border-radius:4px">BALANCE DUE ' . self::money($balance) . '</span>';
+
+        $html = '<h1 style="margin:4px 0 2px;font-size:24px;color:#000066">Sales Receipt</h1>'
+            . '<p style="margin:0 0 10px;color:#43586b">Order #' . $ordersId
+            . ($datePurchased !== '' ? ' &middot; ' . self::e($datePurchased) : '') . '</p>'
+            . '<p style="margin:0 0 12px">' . $badge . '</p>'
+            . '<p style="margin:0 0 12px">Hello ' . self::e($o['customers_name']) . ',<br>'
+            . 'Thank you for shopping with ' . self::e($store) . '. '
+            . ($paymentNote !== '' ? self::e($paymentNote) . ' ' : '')
+            . 'Here is your sales receipt.</p>'
+            . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px">'
+            . '<thead><tr style="background:#eaf1f8">'
+            . '<th style="padding:8px 6px;text-align:left">Item</th>'
+            . '<th style="padding:8px 6px;text-align:center">Qty</th>'
+            . '<th style="padding:8px 6px;text-align:right">Price</th>'
+            . '<th style="padding:8px 6px;text-align:right">Total</th></tr></thead><tbody>'
+            . $itemsHtml . '</tbody></table>'
+            . '<table role="presentation" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px auto;min-width:280px">'
+            . $totalsHtml
+            . '<tr><td style="padding:5px 6px;text-align:right">Amount paid</td><td style="padding:5px 6px;text-align:right;width:130px">' . self::money($summary['applied']) . '</td></tr>'
+            . '<tr><td style="padding:5px 6px;text-align:right"><strong>Balance due</strong></td><td style="padding:5px 6px;text-align:right;width:130px"><strong>' . self::money(max(0, $balance)) . '</strong></td></tr>'
+            . '</table>'
+            . '<h2 style="font-size:16px;color:#000066;margin:14px 0 6px">Payments</h2>'
+            . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px">' . $payHtml . '</table>'
+            . (!empty($o['payment_method']) ? '<p style="margin:0 0 6px"><strong>Payment method:</strong> ' . self::e($o['payment_method']) . '</p>' : '')
+            . (!empty($o['shipping_method']) ? '<p style="margin:0 0 14px"><strong>Shipping / pickup:</strong> ' . self::e(strip_tags($o['shipping_method'])) . '</p>' : '')
+            . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px"><tr>'
+            . '<td style="vertical-align:top;padding-right:14px;width:50%"><strong>Billed to</strong><br>' . self::receiptAddress($o, 'billing_') . '</td>'
+            . '<td style="vertical-align:top;width:50%"><strong>Deliver to</strong><br>' . self::receiptAddress($o, 'delivery_') . '</td>'
+            . '</tr></table>'
+            . '<p style="margin:0 0 4px">Questions about this receipt? Call us at <strong>727-807-9516</strong>'
+            . (defined('STORE_OWNER_EMAIL_ADDRESS') ? ' or reply to this email' : '') . '.</p>'
+            . '<p style="margin:0;color:#43586b">' . self::e($store)
+            . ($storeAddress !== '' ? '<br>' . nl2br(self::e($storeAddress)) : '') . '</p>';
+
+        $text = "SALES RECEIPT
+" . $store . "
+"
+            . ($storeAddress !== '' ? $storeAddress . "
+" : '')
+            . "727-807-9516
+
+"
+            . 'Order #' . $ordersId . ($datePurchased !== '' ? ' - ' . $datePurchased : '') . "
+"
+            . ($paidInFull ? "PAID IN FULL
+
+" : 'BALANCE DUE ' . self::money($balance) . "
+
+")
+            . 'Hello ' . $o['customers_name'] . ",
+"
+            . 'Thank you for shopping with ' . $store . '. '
+            . ($paymentNote !== '' ? $paymentNote . ' ' : '')
+            . "Here is your sales receipt.
+
+"
+            . $itemsText . "
+" . $totalsText
+            . 'Amount paid: ' . self::money($summary['applied']) . "
+"
+            . 'Balance due: ' . self::money(max(0, $balance)) . "
+
+"
+            . "Payments:
+" . $payText
+            . (!empty($o['payment_method']) ? "
+Payment method: " . $o['payment_method'] . "
+" : '')
+            . (!empty($o['shipping_method']) ? 'Shipping / pickup: ' . strip_tags($o['shipping_method']) . "
+" : '')
+            . "
+Questions about this receipt? Call 727-807-9516.
+";
+
+        return [
+            'subject' => 'Sales Receipt - Order #' . $ordersId . ' - ' . $store,
+            'text' => $text,
+            'html' => $html,
+            'order' => $o,
+            'summary' => $summary,
+        ];
+    }
+
+    /**
+     * Email the sales receipt. $toOverride lets staff send to a corrected
+     * address; empty uses the order's customer email. Audited; the
+     * idempotency key blocks a double-click sending twice.
+     */
+    public static function sendSalesReceipt($ordersId, $toOverride = '', $paymentNote = '', $idemKey = '')
+    {
+        $ordersId = (int)$ordersId;
+        if ($idemKey !== '' && self::idemSeen($idemKey)) {
+            return ['ok' => true, 'message' => 'Sales receipt already sent (duplicate submit ignored).'];
+        }
+        $receipt = self::buildSalesReceipt($ordersId, $paymentNote);
+        if ($receipt === null) {
+            return ['ok' => false, 'message' => 'Order not found.'];
+        }
+        $to = trim((string)$toOverride);
+        if ($to === '') {
+            $to = trim((string)$receipt['order']['customers_email_address']);
+        }
+        if (!filter_var($to, FILTER_VALIDATE_EMAIL) || !function_exists('zen_mail')) {
+            return ['ok' => false, 'message' => 'No valid customer email address for this receipt.'];
+        }
+        $store = defined('STORE_NAME') ? STORE_NAME : 'JNS Flooring and Supplies';
+        $from = defined('EMAIL_FROM') ? EMAIL_FROM : $to;
+        $htmlMsg = ['RECEIPT_BODY' => $receipt['html'], 'EMAIL_TO_ADDRESS' => $to];
+        try {
+            zen_mail((string)$receipt['order']['customers_name'], $to, $receipt['subject'],
+                $receipt['text'], $store, $from, $htmlMsg, 'sales_receipt');
+        } catch (Throwable $e) {
+            return ['ok' => false, 'message' => 'Sales receipt email could not be sent.'];
+        }
+        $s = $receipt['summary'];
+        self::audit($ordersId, 'send_sales_receipt', '', $s['applied'], '', $s['balance'], $s['balance'],
+            'Sales receipt emailed to ' . $to, $idemKey);
+        return ['ok' => true, 'message' => 'Sales receipt emailed to ' . $to . '.'];
+    }
+
     private static function sendReceipt(array $order, $amount, $tender, $balanceAfter)
     {
-        $to = (string)($order['customers_email_address'] ?? '');
-        if ($to === '' || !function_exists('zen_mail')) {
-            return false;
-        }
-        $store = defined('STORE_NAME') ? STORE_NAME : 'Store';
-        $from = defined('EMAIL_FROM') ? EMAIL_FROM : $to;
-        $subject = 'Payment received for order #' . (int)$order['orders_id'];
-        $text = "Hello " . (string)$order['customers_name'] . ",\n\n"
-            . "We received your payment of $" . number_format($amount, 2) . " (" . $tender . ") for order #"
-            . (int)$order['orders_id'] . ".\n"
-            . "Remaining balance: $" . number_format($balanceAfter, 2) . "\n\n"
-            . "Thank you,\n" . $store . "\n";
-        try {
-            zen_mail((string)$order['customers_name'], $to, $subject, $text, $store, $from, [], 'default');
-            return true;
-        } catch (Throwable $e) {
-            return false;
-        }
+        $note = 'We received your payment of ' . self::money($amount) . ' (' . $tender . ').';
+        $result = self::sendSalesReceipt((int)$order['orders_id'], '', $note);
+        return !empty($result['ok']);
     }
+
 
     private static function e($s)
     {
@@ -470,6 +675,45 @@ class JnsOrderPaymentsManager
     private static function money($v)
     {
         return '$' . number_format((float)$v, 2);
+    }
+
+
+    /** Navigation buttons for the order-edit page (top buttons + payments panel). */
+    public static function renderOrderNav($ordersId, $compact = false)
+    {
+        $ordersId = (int)$ordersId;
+        $o = self::q("SELECT customers_id FROM " . TABLE_ORDERS . " WHERE orders_id = $ordersId LIMIT 1");
+        if ($o->EOF) {
+            return '';
+        }
+        $customersId = (int)$o->fields['customers_id'];
+        // Preserve the orders-list filters that rode in on the edit URL.
+        $keep = [];
+        foreach (['statusFilterSelect', 'search', 'search_orders_products', 'cID', 'page'] as $k) {
+            if (isset($_GET[$k]) && $_GET[$k] !== '') {
+                $keep[$k] = $_GET[$k];
+            }
+        }
+        $listParams = http_build_query($keep);
+        $editParams = static function ($id) use ($keep) {
+            return http_build_query(array_merge($keep, ['oID' => (int)$id, 'action' => 'edit']));
+        };
+        $prev = self::q("SELECT orders_id FROM " . TABLE_ORDERS . " WHERE orders_id < $ordersId ORDER BY orders_id DESC LIMIT 1");
+        $next = self::q("SELECT orders_id FROM " . TABLE_ORDERS . " WHERE orders_id > $ordersId ORDER BY orders_id ASC LIMIT 1");
+        $btn = 'class="btn btn-default btn-sm" role="button" style="margin:0 6px 6px 0"';
+        $h = '<span class="zenx-order-nav noprint" style="display:inline-block">';
+        if (!$compact && !$prev->EOF) {
+            $h .= '<a ' . $btn . ' href="' . zen_href_link(FILENAME_ORDERS, $editParams($prev->fields['orders_id'])) . '">&laquo; Previous Order ' . (int)$prev->fields['orders_id'] . '</a>';
+        }
+        $h .= '<a ' . $btn . ' href="' . zen_href_link(FILENAME_ORDERS, $listParams) . '">Back to Orders</a>'
+            . '<a ' . $btn . ' href="' . zen_href_link(FILENAME_CUSTOMERS) . '">Customers</a>';
+        if ($customersId > 0) {
+            $h .= '<a ' . $btn . ' href="' . zen_href_link(FILENAME_CUSTOMERS, 'cID=' . $customersId . '&action=edit') . '">This Customer</a>';
+        }
+        if (!$compact && !$next->EOF) {
+            $h .= '<a ' . $btn . ' href="' . zen_href_link(FILENAME_ORDERS, $editParams($next->fields['orders_id'])) . '">Next Order ' . (int)$next->fields['orders_id'] . ' &raquo;</a>';
+        }
+        return $h . '</span>';
     }
 
     /** Panel HTML for the order-edit page. */
@@ -487,8 +731,31 @@ class JnsOrderPaymentsManager
         $balance = $s['balance'];
         $balanceColor = $balance > 0.004 ? '#b00020' : ($balance < -0.004 ? '#7a4d00' : '#1b6e2a');
 
-        $h = '<div class="row noprint" id="zenx-order-payments" style="margin:12px 0">'
+        $h = '<style>
+#zenx-order-payments{color:#172b3a!important;color-scheme:light}
+#zenx-order-payments .panel,#zenx-order-payments{background:#fbfdff!important}
+#zenx-order-payments h3,#zenx-order-payments h4,#zenx-order-payments p,#zenx-order-payments label,#zenx-order-payments td,#zenx-order-payments th{color:#172b3a!important}
+#zenx-order-payments h3{font-size:20px!important;font-weight:700!important;line-height:1.3!important}
+#zenx-order-payments h3 small{color:#43586b!important;font-size:13px!important}
+#zenx-order-payments table{background:#fff!important;border-collapse:collapse!important}
+#zenx-order-payments th,#zenx-order-payments td{background:#fff!important;border-color:#d7e1ec!important;padding:7px 9px!important}
+#zenx-order-payments thead th{background:#eaf1f8!important}
+#zenx-order-payments form{display:flex!important;flex-wrap:wrap!important;align-items:flex-end!important;gap:10px 14px!important}
+#zenx-order-payments form>strong{flex:0 0 100%!important;font-size:15px!important}
+#zenx-order-payments label{display:inline-flex!important;flex-direction:column!important;gap:4px!important;font-weight:600!important;margin:0!important}
+#zenx-order-payments label:has(>input[type="checkbox"]),#zenx-order-payments label:has(>input[type="radio"]){flex-direction:row!important;align-items:center!important;font-weight:500!important;padding-bottom:7px!important}
+#zenx-order-payments input[type="text"],#zenx-order-payments input[type="number"],#zenx-order-payments select,#zenx-order-payments textarea{background:#fff!important;color:#102a43!important;border:1px solid #91a9bf!important;border-radius:6px!important;min-height:34px!important;padding:6px 8px!important;box-shadow:none!important}
+#zenx-order-payments input::placeholder{color:#526f84!important;opacity:1!important}
+#zenx-order-payments input[type="checkbox"],#zenx-order-payments input[type="radio"]{accent-color:#1769c2!important;width:16px!important;height:16px!important;margin:0!important}
+#zenx-order-payments input:focus,#zenx-order-payments select:focus,#zenx-order-payments textarea:focus{border-color:#1769c2!important;outline:2px solid rgba(23,105,194,.25)!important;outline-offset:1px!important}
+#zenx-order-payments .btn-default{background:#fff!important;color:#173a56!important;border:1px solid #91a9bf!important}
+#zenx-order-payments .btn-default:hover,#zenx-order-payments .btn-default:focus{background:#eaf1f8!important;color:#102a43!important}
+#zenx-order-payments .btn-primary{background:#1769c2!important;color:#fff!important;border-color:#1769c2!important}
+#zenx-order-payments .btn-danger{background:#b42318!important;color:#fff!important;border-color:#b42318!important}
+</style>'
+            . '<div class="row noprint" id="zenx-order-payments" style="margin:12px 0">'
             . '<div class="panel panel-default" style="border:1px solid #c9d4e0;border-radius:8px;padding:14px 16px;background:#fbfdff">'
+            . '<div class="noprint" style="position:sticky;top:8px;z-index:5;background:#fbfdff;padding:6px 0 2px;margin-bottom:8px;border-bottom:1px solid #dde6ef">' . self::renderOrderNav($ordersId) . '</div>'
             . '<h3 style="margin:0 0 8px">Order Payments <small style="font-weight:normal;color:#555">(record money already received — this does not charge a card)</small></h3>'
             . '<table class="table table-condensed" style="max-width:560px;margin-bottom:8px"><tbody>'
             . '<tr><td>Order total</td><td class="text-right">' . self::money($s['total']) . '</td></tr>'
@@ -526,6 +793,7 @@ class JnsOrderPaymentsManager
             return $h;
         }
 
+        $h .= self::salesReceiptForm($ordersId, $token, $s);
         $h .= self::recordForm($ordersId, 'payment', $balance, $token, $canRestricted, $s);
         if ($canRestricted) {
             $h .= self::recordForm($ordersId, 'refund', max(0, $s['applied']), $token, $canRestricted, $s);
@@ -537,13 +805,54 @@ class JnsOrderPaymentsManager
     private static function deleteForm($ordersId, $kind, $rowId, $token)
     {
         $idem = bin2hex(random_bytes(16));
-        return '<form method="post" action="' . self::e(zen_href_link(FILENAME_ORDERS, 'oID=' . $ordersId . '&action=edit')) . '" '
+        return '<form method="post" action="' . zen_href_link(FILENAME_ORDERS, 'oID=' . $ordersId . '&action=edit') . '" '
             . 'onsubmit="return confirm(\'Delete this ' . $kind . ' row? The balance will be recalculated and the deletion logged.\')" style="display:inline">'
             . '<input type="hidden" name="securityToken" value="' . $token . '">'
+            . '<input type="hidden" name="oID" value="' . (int)$ordersId . '">'
             . '<input type="hidden" name="jns_op_action" value="delete_' . $kind . '">'
             . '<input type="hidden" name="jns_op_row_id" value="' . $rowId . '">'
             . '<input type="hidden" name="jns_op_idempotency_key" value="' . $idem . '">'
             . '<button type="submit" class="btn btn-default btn-xs">Delete</button></form>';
+    }
+
+
+    /** Sales receipt email: preview + send to the customer (or a corrected address). */
+    private static function salesReceiptForm($ordersId, $token, array $s)
+    {
+        $idem = bin2hex(random_bytes(16));
+        $email = self::e($s['order']['customers_email_address'] ?? '');
+        $receipt = self::buildSalesReceipt($ordersId);
+        $last = self::q("SELECT detail, created_at FROM " . self::pfx() . "jns_order_payments_audit"
+            . " WHERE orders_id = " . (int)$ordersId . " AND action = 'send_sales_receipt'"
+            . " ORDER BY audit_id DESC LIMIT 1");
+        $lastNote = '';
+        if (!$last->EOF) {
+            $lastNote = '<div style="color:#43586b;font-size:12px;margin-top:4px">Last sent: '
+                . self::e(substr((string)$last->fields['created_at'], 0, 16)) . ' — '
+                . self::e($last->fields['detail']) . '</div>';
+        }
+        $preview = '';
+        if ($receipt !== null) {
+            $logo = (defined('HTTP_CATALOG_SERVER') ? HTTP_CATALOG_SERVER : '')
+                . (defined('DIR_WS_CATALOG') ? DIR_WS_CATALOG : '/') . 'email/header-jns.jpg';
+            $preview = '<details style="margin-top:8px"><summary style="cursor:pointer;font-weight:600">Preview sales receipt email</summary>'
+                . '<div style="background:#fff;border:1px solid #c9d4e0;border-radius:6px;padding:14px 18px;margin-top:8px;max-width:680px">'
+                . '<img src="' . self::e($logo) . '" alt="JNS Flooring and Supplies" width="550" height="110" style="max-width:100%;height:auto">'
+                . $receipt['html'] . '</div></details>';
+        }
+        return '<form method="post" action="' . zen_href_link(FILENAME_ORDERS, 'oID=' . $ordersId . '&action=edit') . '" '
+            . 'style="border-top:1px solid #dde6ef;padding-top:10px;margin-top:10px" '
+            . 'onsubmit="return confirm(\'Email the sales receipt for order #' . (int)$ordersId . ' to the address shown?\')">'
+            . '<input type="hidden" name="securityToken" value="' . $token . '">'
+            . '<input type="hidden" name="oID" value="' . (int)$ordersId . '">'
+            . '<input type="hidden" name="jns_op_action" value="send_sales_receipt">'
+            . '<input type="hidden" name="jns_op_idempotency_key" value="' . $idem . '">'
+            . '<strong>Sales Receipt Email</strong> '
+            . '<label>Send to <input type="text" name="jns_op_receipt_email" size="34" maxlength="96" value="' . $email . '"></label> '
+            . '<button type="submit" class="btn btn-primary btn-sm">Email Sales Receipt</button>'
+            . '<div style="color:#555;font-size:12px;margin-top:4px;flex:0 0 100%">Full branded receipt: items, totals, payments and balance due. Nothing is sent until you click.</div>'
+            . $lastNote . $preview
+            . '</form>';
     }
 
     private static function recordForm($ordersId, $kind, $defaultAmount, $token, $canRestricted, array $s)
@@ -551,9 +860,10 @@ class JnsOrderPaymentsManager
         $isRefund = ($kind === 'refund');
         $idem = bin2hex(random_bytes(16));
         $receiptDefault = self::setting('receipt_default', '0') === '1';
-        $h = '<form method="post" action="' . self::e(zen_href_link(FILENAME_ORDERS, 'oID=' . $ordersId . '&action=edit')) . '" '
+        $h = '<form method="post" action="' . zen_href_link(FILENAME_ORDERS, 'oID=' . $ordersId . '&action=edit') . '" '
             . 'style="border-top:1px solid #dde6ef;padding-top:10px;margin-top:10px">'
             . '<input type="hidden" name="securityToken" value="' . $token . '">'
+            . '<input type="hidden" name="oID" value="' . (int)$ordersId . '">'
             . '<input type="hidden" name="jns_op_action" value="record_' . $kind . '">'
             . '<input type="hidden" name="jns_op_idempotency_key" value="' . $idem . '">'
             . '<strong>' . ($isRefund ? 'Record Refund' : 'Record Payment') . '</strong> '
@@ -580,7 +890,7 @@ class JnsOrderPaymentsManager
                 . '<option value="completed">Completed (only if balance reaches $0)</option>'
                 . '</select></label> '
                 . '<label style="font-weight:normal"><input type="checkbox" name="jns_op_send_receipt" value="1"'
-                . ($receiptDefault ? ' checked' : '') . '> Email receipt to customer</label> ';
+                . ($receiptDefault ? ' checked' : '') . '> Email sales receipt to customer</label> ';
         }
         $h .= '<button type="submit" class="btn btn-primary btn-sm">' . ($isRefund ? 'Record Refund' : 'Record Payment') . '</button>'
             . '<div style="color:#555;font-size:12px;margin-top:4px">Record only — no card is charged. Never enter a full card number, expiry or CVV; brand + last 4 only.</div>'
@@ -601,6 +911,14 @@ class JnsOrderPaymentsManager
         $idem = (string)($_POST['jns_op_idempotency_key'] ?? '');
         if ($action === 'delete_payment' || $action === 'delete_refund') {
             return self::deleteRow($action === 'delete_refund' ? 'refund' : 'payment', $ordersId, (int)($_POST['jns_op_row_id'] ?? 0), $idem);
+        }
+        if ($action === 'send_sales_receipt') {
+            if (!self::canRecord()) {
+                return ['ok' => false, 'message' => 'Your admin profile is not allowed to email sales receipts.', 'balance' => null];
+            }
+            $result = self::sendSalesReceipt($ordersId, (string)($_POST['jns_op_receipt_email'] ?? ''), '', $idem);
+            $result['balance'] = null;
+            return $result;
         }
         if ($action === 'record_payment' || $action === 'record_refund') {
             return self::record($action === 'record_refund' ? 'refund' : 'payment', $ordersId, [

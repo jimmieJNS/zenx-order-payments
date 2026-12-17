@@ -17,6 +17,7 @@ class zcObserverJnsOrderPayments extends base
         $this->attach($this, [
             'NOTIFY_ADMIN_ORDER_PREDISPLAY_HOOK',
             'NOTIFY_ADMIN_ORDERS_CONTENT_UNDER_PRODUCTS',
+            'NOTIFY_ADMIN_ORDERS_UPPER_BUTTONS',
         ]);
     }
 
@@ -56,5 +57,13 @@ class zcObserverJnsOrderPayments extends base
             return;
         }
         $extraContent .= JnsOrderPaymentsManager::renderPanel($oID);
+    }
+
+    public function updateNotifyAdminOrdersUpperButtons(&$callingClass, $notifier, $oID, &$leftSideButtons, &$rightSideButtons)
+    {
+        if (empty($_SESSION['admin_id']) || (int)$oID <= 0 || !$this->manager()) {
+            return;
+        }
+        $leftSideButtons .= JnsOrderPaymentsManager::renderOrderNav((int)$oID, true);
     }
 }
