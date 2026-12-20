@@ -6,7 +6,7 @@
 is an **Order Payments** panel showing the order total, amount paid,
 balance due, and every payment/refund recorded so far.
 
-Settings and the audit log: **Tools → Order Payments**.
+Settings and the audit log: **Tools → zenX Order Payments**.
 
 ## Record a payment the customer made after ordering
 
@@ -38,14 +38,14 @@ store credit to sort out separately).
 ## Refunds, adjustments, deleting rows
 
 **Record Refund** appears under Record Payment for admin profiles
-allowed restricted actions (Tools → Order Payments settings).
+allowed restricted actions (Tools → zenX Order Payments settings).
 Adjustment tender and the Delete buttons on history rows need the
 same restricted permission, ask for confirmation, and are written to
 the audit log. Deleting a row recalculates the balance due.
 
 ## Permissions
 
-Tools → Order Payments → Settings: comma-separated admin profile IDs
+Tools → zenX Order Payments → Settings: comma-separated admin profile IDs
 allowed to record payments, and the (usually smaller) list allowed
 refunds/adjustments/deletes. 1 = Superuser. Other profiles can view
 the panel but not record.
@@ -56,8 +56,61 @@ the panel but not record.
   toward the balance, including purchase-order payments.
 - Refreshing after recording cannot double-record (idempotency key).
 - Order totals are never changed by recording a payment.
-- The audit log (Tools → Order Payments) is append-only: who recorded
+- The audit log (Tools → zenX Order Payments) is append-only: who recorded
   what, when, and the balance before/after.
 ## Getting back
 
 Use **Back to Orders**, **Customers**, or **This Customer** at the top of the order page, or the same buttons plus **Previous/Next Order** at the top of the Order Payments panel. No need to scroll to the main menu or use the browser back button.
+
+
+## Authorize.Net refund / void (v1.0.2)
+
+On an order paid by Authorize.Net, the panel shows **Authorize.Net
+Refund / Void** (restricted profiles): charged amount, card last 4 and
+transaction ID are pre-filled. Enter a full or partial refund amount
+(or Void for an unsettled charge), confirm, and the gateway is called
+with the credentials already configured in Modules > Payment >
+Authorize.Net (Accept.js) — no Merchant Interface login needed.
+Only on gateway approval is the refund recorded in the ledger, a Zen
+Books withdrawal entered (Operating, uncleared; voids get no books
+entry because no money settled), the Accept.js transaction history
+mirrored, and the audit log written. A declined/error response
+records nothing and shows the gateway's reason. Refunds work after
+settlement; before settlement, void instead.
+
+## Payment-type-aware refunds (v1.0.3)
+
+Gateway refund sections match how the order was paid: **Authorize.Net
+Refund / Void** only when the order has an Authorize.Net charge,
+**PayPal Refund** only when it has a PayPal capture (full/partial,
+using the PayPal Restful credentials already configured — no PayPal
+login needed; PayPal-Request-Id idempotency, ledger + zenX Zen Books +
+audit only on approval). Mixed payments show each gateway section
+for its portion. Zelle/cash/check/House Credit/store credit orders
+show Record Refund guidance with no gateway button: refund the
+customer the same way they paid, then Record Refund.
+
+## Customer refund email (v1.0.4)
+
+Gateway refunds/voids (Authorize.Net and PayPal) email the customer on approval: amount, order number, refund method, a restocking/shipping note on partial refunds, and 3-5 business days timing, under the store email header. The **Email customer** checkbox on each gateway form is on by default; uncheck it to skip the email. The order-history entry records whether the customer was notified.
+
+## Upgrading from v1.0.5 or earlier (plugin renamed in v1.0.7)
+
+v1.0.7 ships under the new plugin folder `ZenxOrderPayments` (earlier releases used a different folder name). Upload `zc_plugins/ZenxOrderPayments/v1.0.7/`, then install it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Order Payments page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
+
+
+## Invoice PDF (v1.0.7)
+
+On the admin order-edit page (top buttons and the Order Payments
+panel) and on the printable invoice page:
+
+- **Save Invoice PDF** downloads a real PDF invoice file
+  (`Invoice-Order-<id>.pdf`) you can save or print - no more
+  saving the invoice web page.
+- **Email Invoice PDF** emails that PDF to the customer as an
+  attachment (confirm first; nothing is sent until you click).
+
+The PDF shows the store, billed-to / deliver-to, every item with
+model and attributes, order totals, payments recorded, amount
+paid, and balance due (or PAID IN FULL). Sends are written to the
+audit log. No external PDF library is required.
