@@ -1308,13 +1308,13 @@ Payment method: " . $o['payment_method'] . "
             // store has on disk.
             $logoFile = 'email/header-zenx.jpg';
             if (defined('DIR_FS_CATALOG')) {
-                foreach (['email/header-zenx.jpg', 'email/header-jns.jpg', 'email/header.jpg'] as $candidate) {
+                foreach (['email/header-zenx.jpg', 'email/header.jpg'] as $candidate) {
                     if (is_file(DIR_FS_CATALOG . $candidate)) { $logoFile = $candidate; break; }
                 }
             }
             $logo = (defined('HTTP_CATALOG_SERVER') ? HTTP_CATALOG_SERVER : '')
                 . (defined('DIR_WS_CATALOG') ? DIR_WS_CATALOG : '/') . $logoFile;
-            $preview = '<details style="margin-top:8px"><summary style="cursor:pointer;font-weight:600">Preview sales receipt email</summary>'
+            $preview = '<details style="margin-top:8px"><summary class="btn btn-default btn-sm" style="cursor:pointer;font-weight:600;display:inline-block;padding:6px 16px;border:1px solid #8aa5bd;border-radius:999px;background:#e8eff6;color:#173a56;list-style:none">Preview sales receipt email</summary>'
                 . '<div style="background:#fff;border:1px solid #c9d4e0;border-radius:6px;padding:14px 18px;margin-top:8px;max-width:680px">'
                 . '<img src="' . self::e($logo) . '" alt="' . self::e(defined('STORE_NAME') ? STORE_NAME : 'Store') . '" width="550" height="110" style="max-width:100%;height:auto">'
                 . $receipt['html'] . '</div></details>';

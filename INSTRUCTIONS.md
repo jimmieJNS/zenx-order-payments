@@ -114,3 +114,17 @@ The PDF shows the store, billed-to / deliver-to, every item with
 model and attributes, order totals, payments recorded, amount
 paid, and balance due (or PAID IN FULL). Sends are written to the
 audit log. No external PDF library is required.
+
+
+## Admin page layout (v1.0.8)
+
+Tools > zenX Order Payments is now tabbed: **Overview** (summary cards and
+where payments are recorded), **Settings** (Permissions, Receipt Email and
+Order Status Moves sections, with a settings search, Expand all / Collapse
+all, and a sticky Save Settings bar that warns about unsaved changes), and
+**Audit Log** (recent activity with a search box). Layout only — settings,
+data, orders and payment behaviour are unchanged.
+
+## Preview button (v1.0.9)
+
+**Preview sales receipt email** on the order page is a pill/bubble button; click it to open or close the receipt preview. Nothing is sent by previewing.
