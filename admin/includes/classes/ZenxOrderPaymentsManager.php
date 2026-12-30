@@ -51,21 +51,35 @@ class ZenxOrderPaymentsManager
     }
 
     /** Tender label => restricted (refund/adjustment-level permission)? */
+    /** General default tender list. Shops edit it in Settings
+     *  (comma-separated; prefix a tender with * for restricted-only). */
+    public static function defaultTenders(): string
+    {
+        return 'Cash, Check, Zelle, Debit, Credit Card, PayPal, ACH, Store Credit, House Credit, Gift Certificate, *Adjustment';
+    }
+
     public static function tenders()
     {
-        return [
-            'Cash' => false,
-            'Check' => false,
-            'Zelle' => false,
-            'Debit' => false,
-            'Credit Card' => false,
-            'PayPal' => false,
-            'ACH' => false,
-            'Store Credit' => false,
-            'House Credit' => false,
-            'Gift Certificate' => false,
-            'Adjustment' => true,
-        ];
+        $raw = trim(self::setting('tenders', ''));
+        if ($raw === '') $raw = self::defaultTenders();
+        $out = [];
+        foreach (explode(',', $raw) as $part) {
+            $part = trim($part);
+            if ($part === '') continue;
+            $restricted = $part[0] === '*';
+            $name = trim(ltrim($part, '*'));
+            if ($name !== '') $out[$name] = $restricted;
+        }
+        return $out !== [] ? $out : ['Cash' => false, 'Adjustment' => true];
+    }
+
+    /** Editable customer-email wording; blank setting = general default.
+     *  Placeholders: {order_id} {store_name} {amount} {method}. */
+    public static function wording(string $key, string $default, array $vars = []): string
+    {
+        $v = trim(self::setting($key, ''));
+        if ($v === '') $v = $default;
+        return $vars ? strtr($v, $vars) : $v;
     }
 
     private static function pfx()
@@ -989,7 +1003,7 @@ Payment method: " . $o['payment_method'] . "
             . "\nQuestions about this receipt?" . ($phone !== '' ? " Call $phone." : '') . "\n";
 
         return [
-            'subject' => 'Sales Receipt - Order #' . $ordersId . ' - ' . $store,
+            'subject' => self::wording('receipt_subject', 'Sales Receipt - Order #{order_id} - {store_name}', ['{order_id}' => $ordersId, '{store_name}' => $store]),
             'text' => $text,
             'html' => $html,
             'order' => $o,
@@ -1617,7 +1631,7 @@ Payment method: " . $o['payment_method'] . "
         $balanceLine = $balance <= 0.004
             ? 'This invoice is paid in full.'
             : 'Balance due: ' . self::money($balance) . '.';
-        $subject = 'Invoice - Order #' . $ordersId . ' - ' . $store;
+        $subject = self::wording('invoice_subject', 'Invoice - Order #{order_id} - {store_name}', ['{order_id}' => $ordersId, '{store_name}' => $store]);
         $addrText = implode(', ', self::brandAddressLines());
         $phone = self::storePhone();
         $text = 'Hello ' . $o['customers_name'] . ",\n\n"
@@ -2144,11 +2158,11 @@ Payment method: " . $o['payment_method'] . "
         if ($noteOverride !== '') {
             $partialNote = $noteOverride;
         } elseif ($partial && !$isVoid) {
-            $partialNote = 'This is a partial refund. Any restocking fee and the original shipping charges are not included in the refund amount.';
+            $partialNote = self::wording('refund_partial_note', 'This is a partial refund. Any restocking fee and the original shipping charges are not included in the refund amount.');
         }
         $timing = $isVoid
-            ? 'The charge was cancelled before settlement, so you will not be charged. If you see a pending hold from us, your bank should release it within 3-5 business days.'
-            : 'Please allow 3-5 business days for the refund to appear, depending on your bank or PayPal.';
+            ? self::wording('void_timing_note', 'The charge was cancelled before settlement, so you will not be charged. If you see a pending hold from us, your bank should release it within 3-5 business days.')
+            : self::wording('refund_timing_note', 'Please allow 3-5 business days for the refund to appear, depending on your bank or PayPal.');
         $html = self::brandHeaderHtml($title, 'Order #' . $ordersId,
                 '<span style="display:inline-block;background:#173f63;color:#ffffff;font-weight:bold;padding:5px 14px;border-radius:999px;font-size:13px">'
                 . self::e($amt) . '</span>', false)
@@ -2170,7 +2184,7 @@ Payment method: " . $o['payment_method'] . "
             . $timing . "\n\n"
             . "Questions?" . ($phone !== '' ? " Call us at $phone or reply" : " Reply") . " to this email.\n"
             . $store . "\n";
-        $subject = ($isVoid ? 'Void' : 'Refund') . ' - Order #' . $ordersId . ' - ' . $store;
+        $subject = self::wording($isVoid ? 'void_subject' : 'refund_subject', ($isVoid ? 'Void' : 'Refund') . ' - Order #{order_id} - {store_name}', ['{order_id}' => $ordersId, '{store_name}' => $store]);
         try {
             $sent = zen_mail((string)$o->fields['customers_name'], $to, $subject, $text, $store, $from,
                 ['RECEIPT_BODY' => $html, 'EMAIL_TO_ADDRESS' => $to], 'sales_receipt');
@@ -2203,7 +2217,7 @@ Payment method: " . $o['payment_method'] . "
         if (!$dup->EOF) {
             return ' Zen Books entry already exists.';
         }
-        $acct = self::q("SELECT account_id FROM " . $p . "zenx_checks_bank_accounts WHERE name = 'Operating' AND active = 1 LIMIT 1");
+        $acct = self::q("SELECT account_id FROM " . $p . "zenx_checks_bank_accounts WHERE name = " . self::sqlStr(trim(self::setting('books_bank_account_name', 'Operating')) !== '' ? trim(self::setting('books_bank_account_name', 'Operating')) : 'Operating') . " AND active = 1 LIMIT 1");
         if ($acct->EOF) {
             $acct = self::q("SELECT account_id FROM " . $p . "zenx_checks_bank_accounts WHERE account_type = 'bank' AND active = 1 ORDER BY sort_order, account_id LIMIT 1");
         }
@@ -2216,7 +2230,7 @@ Payment method: " . $o['payment_method'] . "
                  . self::sqlStr(self::cut($customerName, 200)) . ", " . self::sqlStr(self::cut($memo, 255)) . ", "
                  . (-(int)round($amount * 100)) . ", " . self::sqlStr($sourceRef) . ", 'uncleared', "
                  . (int)($_SESSION['admin_id'] ?? 0) . ", NOW())");
-        return ' Zen Books withdrawal entered (Operating, uncleared).';
+        return ' Zen Books withdrawal entered (' . (trim(self::setting('books_bank_account_name', 'Operating')) ?: 'Operating') . ', uncleared).';
     }
 
     /**

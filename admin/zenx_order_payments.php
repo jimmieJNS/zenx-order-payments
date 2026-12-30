@@ -45,6 +45,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ZenxOrderPaymentsManager::setSetting('receipt_default', !empty($_POST['receipt_default']) && is_scalar($_POST['receipt_default']) ? '1' : '0');
         ZenxOrderPaymentsManager::setSetting('status_processing_id', $statusProcessing);
         ZenxOrderPaymentsManager::setSetting('status_completed_id', $statusCompleted);
+        foreach (['tenders','receipt_subject','invoice_subject','refund_subject','void_subject','refund_partial_note','refund_timing_note','void_timing_note','books_bank_account_name'] as $jopKey) {
+            if (isset($_POST[$jopKey]) && is_scalar($_POST[$jopKey])) {
+                ZenxOrderPaymentsManager::setSetting($jopKey, trim((string)$_POST[$jopKey]));
+            }
+        }
         $messageStack->add_session('Order Payments settings saved.', 'success');
         zen_redirect(zen_href_link(FILENAME_ZENX_ORDER_PAYMENTS, 'tab=settings'));
     }
@@ -60,6 +65,17 @@ $jopRestrictedProfiles = ZenxOrderPaymentsManager::setting('restricted_profiles'
 $jopReceiptDefault = ZenxOrderPaymentsManager::setting('receipt_default', '0') === '1';
 $jopStatusProcessing = ZenxOrderPaymentsManager::setting('status_processing_id', '2');
 $jopStatusCompleted = ZenxOrderPaymentsManager::setting('status_completed_id', '5');
+$jopWording = [
+    'tenders' => ['Tender types', ZenxOrderPaymentsManager::defaultTenders(), 'Comma-separated tenders offered when recording a payment. Prefix with * for restricted-profiles-only (e.g. *Adjustment). Blank = default list.'],
+    'receipt_subject' => ['Receipt email subject', 'Sales Receipt - Order #{order_id} - {store_name}', 'Placeholders: {order_id} {store_name}. Blank = default.'],
+    'invoice_subject' => ['Invoice email subject', 'Invoice - Order #{order_id} - {store_name}', 'Placeholders: {order_id} {store_name}. Blank = default.'],
+    'refund_subject' => ['Refund email subject', 'Refund - Order #{order_id} - {store_name}', 'Placeholders: {order_id} {store_name}. Blank = default.'],
+    'void_subject' => ['Void email subject', 'Void - Order #{order_id} - {store_name}', 'Placeholders: {order_id} {store_name}. Blank = default.'],
+    'refund_partial_note' => ['Partial refund note', 'This is a partial refund. Any restocking fee and the original shipping charges are not included in the refund amount.', 'Shown on partial-refund emails. Blank = default.'],
+    'refund_timing_note' => ['Refund timing note', 'Please allow 3-5 business days for the refund to appear, depending on your bank or PayPal.', 'Shown on refund emails. Blank = default.'],
+    'void_timing_note' => ['Void timing note', 'The charge was cancelled before settlement, so you will not be charged. If you see a pending hold from us, your bank should release it within 3-5 business days.', 'Shown on void emails. Blank = default.'],
+    'books_bank_account_name' => ['Zen Books bank account name', 'Operating', 'Account gateway refunds post to in Zen Books (if installed). Blank = Operating.'],
+];
 $jopAuditRows = ZenxOrderPaymentsManager::recentAudit(50);
 ?>
 <!doctype html>
@@ -247,6 +263,21 @@ body.zenx-admin-skin.zenx-dark .zenx-op-admin .zop-savebar.zop-dirty-on .zop-dir
           <div class="zop-field"><input type="text" class="form-control" id="status_completed_id" name="status_completed_id" size="4"
             value="<?php echo jop_e($jopStatusCompleted); ?>"></div>
         </div>
+      </div>
+    </details>
+
+    <details class="zop-section" open>
+      <summary><span class="zop-title">Tenders &amp; Email Wording</span><span class="zop-badge"><?php echo count($jopWording); ?> settings</span>
+        <span class="zop-section-help">Tender list and customer email wording. The general default is shown beside each field; blank uses the default.</span></summary>
+      <div class="zop-body">
+        <?php foreach ($jopWording as $jopKey => [$jopLabel, $jopDefault, $jopHelp]) { ?>
+        <div class="zop-row" data-search="<?php echo jop_e(strtolower($jopLabel . ' ' . $jopKey)); ?>">
+          <div class="zop-label"><label for="<?php echo $jopKey; ?>"><?php echo jop_e($jopLabel); ?></label>
+            <span class="zop-help"><?php echo jop_e($jopHelp); ?><br>Default: <?php echo jop_e($jopDefault); ?></span></div>
+          <div class="zop-field"><input type="text" class="form-control" id="<?php echo $jopKey; ?>" name="<?php echo $jopKey; ?>" size="60"
+            value="<?php echo jop_e(ZenxOrderPaymentsManager::setting($jopKey, '')); ?>" placeholder="<?php echo jop_e($jopDefault); ?>"></div>
+        </div>
+        <?php } ?>
       </div>
     </details>
 

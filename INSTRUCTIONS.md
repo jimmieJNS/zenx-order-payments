@@ -179,3 +179,7 @@ Sent sales-receipt, invoice and refund/void emails start at their title/badge; t
   placeholder when a line has no image). The invoice email now shows
   the items and totals as well as attaching the PDF. No settings or
   payment behaviour changes.
+
+## v1.0.17 (2026-12-30)
+
+Hardcoded-settings audit: tender list, receipt/invoice/refund/void email subjects, partial-refund and refund/void timing notes, and the Zen Books bank account name are now settings (Settings > Tenders & Email Wording, general default shown beside each field, blank = default). Existing values/behavior unchanged.
