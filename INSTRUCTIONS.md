@@ -162,3 +162,16 @@ invoice PDF and sales receipt.
 ## v1.0.14 (2026-12-30)
 
 - Direct-access guards: opening a plugin PHP file by its web address now shows "Illegal Access" instead of a server error.
+
+## v1.0.15 (2026-12-30)
+
+- Branded customer documents: the invoice PDF, invoice email, sales
+  receipt email and refund/void email share one light design — store
+  name/address/phone (from your store settings) on the left, store
+  logo (template logo or email header image) on the right, a navy
+  items table with product image / qty / item / model / price / total,
+  a totals block and a PAID IN FULL / BALANCE DUE badge. Product
+  thumbnails are embedded in the invoice PDF (downscaled; a light
+  placeholder when a line has no image). The invoice email now shows
+  the items and totals as well as attaching the PDF. No settings or
+  payment behaviour changes.

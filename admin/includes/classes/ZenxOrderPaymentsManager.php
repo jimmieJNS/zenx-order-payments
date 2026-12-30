@@ -622,6 +622,214 @@ class ZenxOrderPaymentsManager
         return rtrim(rtrim(number_format($q, 2, '.', ''), '0'), '.');
     }
 
+    // -----------------------------------------------------------------
+    // Branded documents (invoice PDF/email, sales receipt, refund/void)
+    // Light design: store name/address/phone left, logo right, navy
+    // #173f63 table header. Everything store-neutral: name, address and
+    // phone come from the store's own Zen Cart settings, the logo from
+    // the store's template/email header image when one is on disk.
+    // -----------------------------------------------------------------
+
+    private static function brandName()
+    {
+        return defined('STORE_NAME') ? trim((string)STORE_NAME) : 'Store';
+    }
+
+    /** Store address lines from STORE_NAME_ADDRESS, name/phone deduped. */
+    private static function brandAddressLines()
+    {
+        if (!defined('STORE_NAME_ADDRESS')) return [];
+        $raw = str_replace(['<br>', '<br/>', '<br />', '<BR>', '<BR/>', '<BR />'], "\n", (string)STORE_NAME_ADDRESS);
+        $phoneDigits = preg_replace('/\D/', '', self::storePhone());
+        $nameNorm = preg_replace('/[^a-z0-9]/', '', strtolower(self::brandName()));
+        $lines = [];
+        foreach (explode("\n", strip_tags($raw)) as $line) {
+            $line = trim($line);
+            if ($line === '') continue;
+            $norm = preg_replace('/[^a-z0-9]/', '', strtolower($line));
+            if ($norm === $nameNorm) continue;
+            // First address line is usually the store name again (maybe
+            // worded slightly differently); drop near-duplicates of it.
+            if ($lines === [] && $nameNorm !== '' && similar_text($norm, $nameNorm) / max(1, strlen($nameNorm)) > 0.72
+                && !preg_match('/^\d/', $line)) {
+                continue;
+            }
+            if ($phoneDigits !== '' && preg_replace('/\D/', '', $line) === $phoneDigits) continue;
+            $lines[] = $line;
+        }
+        return $lines;
+    }
+
+    /**
+     * Store logo on disk + its public URL, or null. Prefers a plain
+     * template logo (zenX template setting / HEADER_LOGO_IMAGE) over
+     * the wide email header banner, which already contains the store
+     * name/address as part of the image.
+     * Returns ['path'=>filesystem path, 'url'=>public URL] or null.
+     */
+    private static function brandLogo()
+    {
+        static $cache = false;
+        if ($cache !== false) return $cache;
+        $cache = null;
+        if (!defined('DIR_FS_CATALOG')) return $cache;
+        $candidates = []; // catalog-relative paths, best first
+        foreach (['ZENX_TPL_LOGO_FILE', 'HEADER_LOGO_IMAGE'] as $const) {
+            if (!defined($const)) continue;
+            $file = trim((string)constant($const));
+            if ($file === '' || strpos($file, '..') !== false) continue;
+            if (strpos($file, '/') !== false) {
+                $candidates[] = ltrim($file, '/');
+            } else {
+                foreach ((array)glob(DIR_FS_CATALOG . 'includes/templates/*/images/' . $file) as $hit) {
+                    $candidates[] = substr($hit, strlen(DIR_FS_CATALOG));
+                }
+                $candidates[] = 'images/' . $file;
+            }
+        }
+        if (defined('EMAIL_LOGO_FILENAME') && trim((string)EMAIL_LOGO_FILENAME) !== '') {
+            $candidates[] = 'email/' . ltrim(trim((string)EMAIL_LOGO_FILENAME), '/');
+        }
+        $candidates[] = 'email/header-zenx.jpg';
+        $candidates[] = 'email/header.jpg';
+        $candidates[] = 'email/header.png';
+        foreach (array_unique($candidates) as $rel) {
+            $path = DIR_FS_CATALOG . $rel;
+            if (!is_file($path) || !is_readable($path)) continue;
+            $info = @getimagesize($path);
+            if ($info === false || empty($info[0])) continue;
+            $url = (defined('HTTP_CATALOG_SERVER') ? HTTP_CATALOG_SERVER : '')
+                . (defined('DIR_WS_CATALOG') ? DIR_WS_CATALOG : '/')
+                . implode('/', array_map('rawurlencode', explode('/', str_replace('\\', '/', $rel))));
+            $cache = ['path' => $path, 'url' => $url, 'width' => (int)$info[0], 'height' => (int)$info[1]];
+            return $cache;
+        }
+        return $cache;
+    }
+
+    /** Public URL for a product image file ('' when none on file). */
+    private static function productImageUrl($imageFile)
+    {
+        $imageFile = trim((string)$imageFile);
+        if ($imageFile === '' || strpos($imageFile, '..') !== false) return '';
+        $dir = defined('DIR_WS_IMAGES') ? DIR_WS_IMAGES : 'images/';
+        return (defined('HTTP_CATALOG_SERVER') ? HTTP_CATALOG_SERVER : '')
+            . (defined('DIR_WS_CATALOG') ? DIR_WS_CATALOG : '/') . $dir
+            . implode('/', array_map('rawurlencode', explode('/', str_replace('\\', '/', $imageFile))));
+    }
+
+    private static function badgeHtml($balance)
+    {
+        return $balance <= 0.004
+            ? '<span style="display:inline-block;background:#1b6e2a;color:#ffffff;font-weight:bold;padding:5px 14px;border-radius:999px;font-size:13px">PAID IN FULL</span>'
+            : '<span style="display:inline-block;background:#b00020;color:#ffffff;font-weight:bold;padding:5px 14px;border-radius:999px;font-size:13px">BALANCE DUE ' . self::money($balance) . '</span>';
+    }
+
+    /**
+     * Branded document header + title row (HTML email fragment).
+     * Left: store name/address/phone. Right: store logo.
+     * Then the document title, meta line and optional badge.
+     */
+    private static function brandHeaderHtml($title, $meta = '', $badge = '')
+    {
+        $logo = self::brandLogo();
+        $phone = self::storePhone();
+        $left = '<div style="font-size:20px;font-weight:bold;color:#173f63;line-height:1.2">' . self::e(self::brandName()) . '</div>';
+        foreach (self::brandAddressLines() as $line) {
+            $left .= '<div style="font-size:12px;color:#43586b;line-height:1.35">' . self::e($line) . '</div>';
+        }
+        if ($phone !== '') {
+            $left .= '<div style="font-size:12px;color:#43586b;line-height:1.35">' . self::e($phone) . '</div>';
+        }
+        $right = $logo !== null
+            ? '<img src="' . self::e($logo['url']) . '" alt="' . self::e(self::brandName()) . '" style="max-width:230px;max-height:72px;width:auto;height:auto">'
+            : '';
+        return '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;border-bottom:3px solid #173f63;margin:0 0 14px"><tr>'
+            . '<td style="vertical-align:top;padding:0 12px 10px 0">' . $left . '</td>'
+            . '<td style="vertical-align:top;text-align:right;padding:0 0 10px">' . $right . '</td>'
+            . '</tr></table>'
+            . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 12px"><tr>'
+            . '<td style="vertical-align:middle"><span style="font-size:24px;font-weight:bold;color:#173f63">' . self::e($title) . '</span>'
+            . ($meta !== '' ? '<div style="color:#43586b;font-size:13px;margin-top:2px">' . self::e($meta) . '</div>' : '')
+            . '</td>'
+            . ($badge !== '' ? '<td style="vertical-align:middle;text-align:right;padding-left:12px">' . $badge . '</td>' : '')
+            . '</tr></table>';
+    }
+
+    private static function brandFooterHtml($question = 'Questions about this document?')
+    {
+        $phone = self::storePhone();
+        $addr = self::brandAddressLines();
+        return '<p style="margin:14px 0 4px">' . self::e($question)
+            . ($phone !== '' ? ' Call us at <strong>' . self::e($phone) . '</strong>' : '')
+            . (defined('STORE_OWNER_EMAIL_ADDRESS') ? ($phone !== '' ? ' or reply to this email' : ' Reply to this email') : '') . '.</p>'
+            . '<p style="margin:0;color:#43586b;font-size:13px"><strong style="color:#173f63">' . self::e(self::brandName()) . '</strong>'
+            . ($addr ? '<br>' . self::e(implode(', ', $addr)) : '')
+            . ($phone !== '' ? '<br>' . self::e($phone) : '') . '</p>';
+    }
+
+    /**
+     * Branded items table: image / qty / item / model / price / total.
+     * Rows are orders_products rows with optional _attrs (strings) and
+     * _product_image (products.products_image).
+     */
+    private static function itemsTableHtml(array $items)
+    {
+        $th = 'padding:9px 8px;color:#ffffff;font-size:12px;letter-spacing:.04em;text-transform:uppercase';
+        $html = '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px">'
+            . '<thead><tr style="background:#173f63">'
+            . '<th style="' . $th . ';text-align:left;border-radius:6px 0 0 0">Image</th>'
+            . '<th style="' . $th . ';text-align:center">Qty</th>'
+            . '<th style="' . $th . ';text-align:left">Item</th>'
+            . '<th style="' . $th . ';text-align:left">Model</th>'
+            . '<th style="' . $th . ';text-align:right">Price</th>'
+            . '<th style="' . $th . ';text-align:right;border-radius:0 6px 0 0">Total</th>'
+            . '</tr></thead><tbody>';
+        $i = 0;
+        foreach ($items as $it) {
+            $qty = (float)$it['products_quantity'];
+            $line = round((float)$it['final_price'] * $qty + (float)($it['onetime_charges'] ?? 0), 2);
+            $imgUrl = self::productImageUrl($it['_product_image'] ?? '');
+            $img = $imgUrl !== ''
+                ? '<img src="' . self::e($imgUrl) . '" alt="" width="54" height="54" style="width:54px;height:54px;object-fit:contain;border:1px solid #d7e1ec;border-radius:6px;background:#ffffff">'
+                : '<div style="width:54px;height:54px;border:1px solid #d7e1ec;border-radius:6px;background:#eef3f8;color:#8aa5bd;text-align:center;line-height:54px;font-size:18px">&mdash;</div>';
+            $attrs = $it['_attrs'] ?? [];
+            $td = 'padding:8px;border-bottom:1px solid #e3ebf3;vertical-align:top' . ($i % 2 ? ';background:#f4f8fc' : '');
+            $html .= '<tr>'
+                . '<td style="' . $td . ';width:62px">' . $img . '</td>'
+                . '<td style="' . $td . ';text-align:center">' . self::receiptQty($qty) . '</td>'
+                . '<td style="' . $td . '"><strong>' . self::e($it['products_name']) . '</strong>'
+                . ($attrs ? '<br><span style="color:#5a6b7a;font-size:12px">' . self::e(implode('; ', $attrs)) . '</span>' : '')
+                . '</td>'
+                . '<td style="' . $td . ';color:#43586b;font-size:12px;word-break:break-word">' . self::e(trim((string)($it['products_model'] ?? ''))) . '</td>'
+                . '<td style="' . $td . ';text-align:right;white-space:nowrap">' . self::money($it['final_price']) . '</td>'
+                . '<td style="' . $td . ';text-align:right;white-space:nowrap"><strong>' . self::money($line) . '</strong></td></tr>';
+            $i++;
+        }
+        return $html . '</tbody></table>';
+    }
+
+    /** Order totals + amount paid / balance due, right-aligned table. */
+    private static function totalsTableHtml(array $totals, array $summary)
+    {
+        $html = '<table role="presentation" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px auto;min-width:290px">';
+        foreach ($totals as $t) {
+            $title = trim(html_entity_decode(strip_tags((string)$t['title']), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            $text = trim(html_entity_decode(strip_tags((string)$t['text']), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            if ($text === '') $text = self::money($t['value']);
+            $isTotal = (($t['class'] ?? '') === 'ot_total');
+            $style = 'padding:5px 8px;text-align:right' . ($isTotal ? ';border-top:2px solid #173f63;font-size:16px;color:#173f63' : '');
+            $html .= '<tr><td style="' . $style . '">' . ($isTotal ? '<strong>' : '') . self::e($title) . ($isTotal ? '</strong>' : '') . '</td>'
+                . '<td style="' . $style . ';width:130px;white-space:nowrap">' . ($isTotal ? '<strong>' : '') . self::e($text) . ($isTotal ? '</strong>' : '') . '</td></tr>';
+        }
+        $html .= '<tr><td style="padding:5px 8px;text-align:right">Amount paid</td>'
+            . '<td style="padding:5px 8px;text-align:right;width:130px;white-space:nowrap">' . self::money($summary['applied']) . '</td></tr>'
+            . '<tr><td style="padding:6px 8px;text-align:right;background:#eaf1f8;border-radius:6px 0 0 6px"><strong>Balance due</strong></td>'
+            . '<td style="padding:6px 8px;text-align:right;width:130px;white-space:nowrap;background:#eaf1f8;border-radius:0 6px 6px 0"><strong>'
+            . self::money(max(0, $summary['balance'])) . '</strong></td></tr></table>';
+        return $html;
+    }
+
     /**
      * Build the store sales receipt for an order.
      * Returns ['subject'=>, 'text'=>, 'html'=>fragment, 'order'=>row, 'summary'=>]
@@ -645,10 +853,12 @@ class ZenxOrderPaymentsManager
         $balance = $summary['balance'];
         $paidInFull = $balance <= 0.004;
 
-        // Items
-        $itemsHtml = '';
+        // Items (with product image for the branded table)
+        $items = [];
         $itemsText = '';
-        $pr = self::q("SELECT * FROM " . TABLE_ORDERS_PRODUCTS . " WHERE orders_id = $ordersId ORDER BY orders_products_id");
+        $pr = self::q("SELECT op.*, p.products_image AS _product_image FROM " . TABLE_ORDERS_PRODUCTS . " op"
+            . " LEFT JOIN " . (defined('TABLE_PRODUCTS') ? TABLE_PRODUCTS : self::pfx() . 'products') . " p ON p.products_id = op.products_id"
+            . " WHERE op.orders_id = $ordersId ORDER BY op.orders_products_id");
         while (!$pr->EOF) {
             $it = $pr->fields;
             $qty = (float)$it['products_quantity'];
@@ -660,38 +870,27 @@ class ZenxOrderPaymentsManager
                 $attrs[] = trim($ar->fields['products_options'] . ': ' . $ar->fields['products_options_values']);
                 $ar->MoveNext();
             }
+            $it['_attrs'] = $attrs;
+            $items[] = $it;
             $model = trim((string)$it['products_model']);
-            $itemsHtml .= '<tr>'
-                . '<td style="padding:8px 6px;border-bottom:1px solid #e3ebf3;vertical-align:top">'
-                . '<strong>' . self::e($it['products_name']) . '</strong>'
-                . ($model !== '' ? '<br><span style="color:#5a6b7a;font-size:12px">Model: ' . self::e($model) . '</span>' : '')
-                . ($attrs ? '<br><span style="color:#5a6b7a;font-size:12px">' . self::e(implode('; ', $attrs)) . '</span>' : '')
-                . '</td>'
-                . '<td style="padding:8px 6px;border-bottom:1px solid #e3ebf3;text-align:center;vertical-align:top">' . self::receiptQty($qty) . '</td>'
-                . '<td style="padding:8px 6px;border-bottom:1px solid #e3ebf3;text-align:right;vertical-align:top">' . self::money($it['final_price']) . '</td>'
-                . '<td style="padding:8px 6px;border-bottom:1px solid #e3ebf3;text-align:right;vertical-align:top"><strong>' . self::money($line) . '</strong></td></tr>';
             $itemsText .= self::receiptQty($qty) . ' x ' . $it['products_name']
                 . ($model !== '' ? ' (' . $model . ')' : '')
                 . ($attrs ? ' [' . implode('; ', $attrs) . ']' : '')
-                . ' @ ' . self::money($it['final_price']) . ' = ' . self::money($line) . "
-";
+                . ' @ ' . self::money($it['final_price']) . ' = ' . self::money($line) . "\n";
             $pr->MoveNext();
         }
+        $itemsHtml = self::itemsTableHtml($items);
 
         // Order totals (subtotal, shipping, tax, discounts, total...)
-        $totalsHtml = '';
+        $totals = [];
         $totalsText = '';
         $tr = self::q("SELECT title, text, value, class FROM " . TABLE_ORDERS_TOTAL . " WHERE orders_id = $ordersId ORDER BY sort_order, orders_total_id");
         while (!$tr->EOF) {
+            $totals[] = $tr->fields;
             $title = trim(html_entity_decode(strip_tags((string)$tr->fields['title']), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
             $text = trim(html_entity_decode(strip_tags((string)$tr->fields['text']), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
             if ($text === '') $text = self::money($tr->fields['value']);
-            $isTotal = ($tr->fields['class'] === 'ot_total');
-            $style = 'padding:5px 6px;text-align:right' . ($isTotal ? ';border-top:2px solid #1769c2;font-size:16px' : '');
-            $totalsHtml .= '<tr><td style="' . $style . '">' . ($isTotal ? '<strong>' : '') . self::e($title) . ($isTotal ? '</strong>' : '') . '</td>'
-                . '<td style="' . $style . ';width:130px">' . ($isTotal ? '<strong>' : '') . self::e($text) . ($isTotal ? '</strong>' : '') . '</td></tr>';
-            $totalsText .= $title . ' ' . $text . "
-";
+            $totalsText .= $title . ' ' . $text . "\n";
             $tr->MoveNext();
         }
 
@@ -721,43 +920,29 @@ class ZenxOrderPaymentsManager
         }
 
         $phone = self::storePhone();
-        $badge = $paidInFull
-            ? '<span style="display:inline-block;background:#1b6e2a;color:#fff;font-weight:bold;padding:4px 12px;border-radius:4px">PAID IN FULL</span>'
-            : '<span style="display:inline-block;background:#b00020;color:#fff;font-weight:bold;padding:4px 12px;border-radius:4px">BALANCE DUE ' . self::money($balance) . '</span>';
-
-        $html = '<h1 style="margin:4px 0 2px;font-size:24px;color:#000066">Sales Receipt</h1>'
-            . '<p style="margin:0 0 10px;color:#43586b">Order #' . $ordersId
-            . ($datePurchased !== '' ? ' &middot; ' . self::e($datePurchased) : '') . '</p>'
-            . '<p style="margin:0 0 12px">' . $badge . '</p>'
+        $html = self::brandHeaderHtml('Sales Receipt',
+                'Order #' . $ordersId . ($datePurchased !== '' ? ' - ' . $datePurchased : ''),
+                self::badgeHtml($balance))
             . '<p style="margin:0 0 12px">Hello ' . self::e($o['customers_name']) . ',<br>'
             . 'Thank you for shopping with ' . self::e($store) . '. '
             . ($paymentNote !== '' ? self::e($paymentNote) . ' ' : '')
             . 'Here is your sales receipt.</p>'
+            . $itemsHtml
+            . self::totalsTableHtml($totals, $summary)
+            . '<h2 style="font-size:16px;color:#173f63;margin:14px 0 6px">Payments</h2>'
             . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px">'
-            . '<thead><tr style="background:#eaf1f8">'
-            . '<th style="padding:8px 6px;text-align:left">Item</th>'
-            . '<th style="padding:8px 6px;text-align:center">Qty</th>'
-            . '<th style="padding:8px 6px;text-align:right">Price</th>'
-            . '<th style="padding:8px 6px;text-align:right">Total</th></tr></thead><tbody>'
-            . $itemsHtml . '</tbody></table>'
-            . '<table role="presentation" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px auto;min-width:280px">'
-            . $totalsHtml
-            . '<tr><td style="padding:5px 6px;text-align:right">Amount paid</td><td style="padding:5px 6px;text-align:right;width:130px">' . self::money($summary['applied']) . '</td></tr>'
-            . '<tr><td style="padding:5px 6px;text-align:right"><strong>Balance due</strong></td><td style="padding:5px 6px;text-align:right;width:130px"><strong>' . self::money(max(0, $balance)) . '</strong></td></tr>'
-            . '</table>'
-            . '<h2 style="font-size:16px;color:#000066;margin:14px 0 6px">Payments</h2>'
-            . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px">' . $payHtml . '</table>'
+            . '<thead><tr style="background:#173f63">'
+            . '<th style="padding:7px 8px;color:#ffffff;font-size:12px;text-align:left;border-radius:6px 0 0 0">Date</th>'
+            . '<th style="padding:7px 8px;color:#ffffff;font-size:12px;text-align:left">Description</th>'
+            . '<th style="padding:7px 8px;color:#ffffff;font-size:12px;text-align:right;border-radius:0 6px 0 0">Amount</th></tr></thead>'
+            . '<tbody>' . $payHtml . '</tbody></table>'
             . (!empty($o['payment_method']) ? '<p style="margin:0 0 6px"><strong>Payment method:</strong> ' . self::e($o['payment_method']) . '</p>' : '')
             . (!empty($o['shipping_method']) ? '<p style="margin:0 0 14px"><strong>Shipping / pickup:</strong> ' . self::e(html_entity_decode(strip_tags((string)$o['shipping_method']), ENT_QUOTES | ENT_HTML5, 'UTF-8')) . '</p>' : '')
-            . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px"><tr>'
-            . '<td style="vertical-align:top;padding-right:14px;width:50%"><strong>Billed to</strong><br>' . self::receiptAddress($o, 'billing_') . '</td>'
-            . '<td style="vertical-align:top;width:50%"><strong>Deliver to</strong><br>' . self::receiptAddress($o, 'delivery_') . '</td>'
+            . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 6px"><tr>'
+            . '<td style="vertical-align:top;padding-right:14px;width:50%"><strong style="color:#173f63">Billed to</strong><br>' . self::receiptAddress($o, 'billing_') . '</td>'
+            . '<td style="vertical-align:top;width:50%"><strong style="color:#173f63">Deliver to</strong><br>' . self::receiptAddress($o, 'delivery_') . '</td>'
             . '</tr></table>'
-            . '<p style="margin:0 0 4px">Questions about this receipt?'
-            . ($phone !== '' ? ' Call us at <strong>' . self::e($phone) . '</strong>' : '')
-            . (defined('STORE_OWNER_EMAIL_ADDRESS') ? ($phone !== '' ? ' or reply to this email' : ' Reply to this email') : '') . '.</p>'
-            . '<p style="margin:0;color:#43586b">' . self::e($store)
-            . ($storeAddress !== '' ? '<br>' . nl2br(self::e($storeAddress)) : '') . '</p>';
+            . self::brandFooterHtml('Questions about this receipt?');
 
         $text = "SALES RECEIPT
 " . $store . "
@@ -929,44 +1114,65 @@ Payment method: " . $o['payment_method'] . "
     }
 
     /**
-     * Store header/logo image as embeddable JPEG bytes for the invoice.
-     * Uses the email header image (logo + store name/address on most
-     * stores); converts PNG/GIF via GD when needed. Null = text header.
+     * Any image file as embeddable JPEG bytes for the hand-rolled PDF.
+     * JPEGs pass through (optionally downscaled); PNG/GIF convert via
+     * GD on a white background. $maxDim > 0 downscales the long side
+     * (product thumbnails, so a big catalog photo cannot bloat the PDF).
      * Returns ['bytes'=>, 'width'=>, 'height'=>] or null.
      */
+    private static function pdfImageBytes($path, $maxDim = 0)
+    {
+        if (!is_file($path) || !is_readable($path)) return null;
+        $info = @getimagesize($path);
+        if ($info === false || empty($info[0]) || empty($info[1])) return null;
+        $w = (int)$info[0]; $h = (int)$info[1];
+        $needsScale = $maxDim > 0 && max($w, $h) > $maxDim;
+        if (($info[2] ?? 0) === IMAGETYPE_JPEG && !$needsScale) {
+            $bytes = @file_get_contents($path);
+            return ($bytes !== false && $bytes !== '')
+                ? ['bytes' => $bytes, 'width' => $w, 'height' => $h] : null;
+        }
+        if (!function_exists('imagecreatefromstring') || !function_exists('imagejpeg')) return null;
+        $img = @imagecreatefromstring((string)@file_get_contents($path));
+        if ($img === false) return null;
+        $scale = $needsScale ? $maxDim / max($w, $h) : 1.0;
+        $nw = max(1, (int)round($w * $scale));
+        $nh = max(1, (int)round($h * $scale));
+        $flat = imagecreatetruecolor($nw, $nh);
+        $white = imagecolorallocate($flat, 255, 255, 255);
+        imagefill($flat, 0, 0, $white);
+        imagecopyresampled($flat, $img, 0, 0, 0, 0, $nw, $nh, $w, $h);
+        ob_start();
+        imagejpeg($flat, null, 85);
+        $bytes = ob_get_clean();
+        imagedestroy($img);
+        imagedestroy($flat);
+        return ($bytes !== false && $bytes !== '')
+            ? ['bytes' => $bytes, 'width' => $nw, 'height' => $nh] : null;
+    }
+
+    /** Store logo as embeddable JPEG bytes (same source as HTML docs). */
     private static function pdfLogo()
     {
-        if (!defined('DIR_FS_CATALOG')) return null;
-        foreach (['email/header-zenx.jpg', 'email/header.jpg', 'email/header.png'] as $candidate) {
-            $path = DIR_FS_CATALOG . $candidate;
-            if (!is_file($path) || !is_readable($path)) continue;
-            $info = @getimagesize($path);
-            if ($info === false || empty($info[0]) || empty($info[1])) continue;
-            if (($info[2] ?? 0) === IMAGETYPE_JPEG) {
-                $bytes = @file_get_contents($path);
-                if ($bytes !== false && $bytes !== '') {
-                    return ['bytes' => $bytes, 'width' => (int)$info[0], 'height' => (int)$info[1]];
-                }
-                continue;
-            }
-            if (function_exists('imagecreatefromstring') && function_exists('imagejpeg')) {
-                $img = @imagecreatefromstring((string)@file_get_contents($path));
-                if ($img === false) continue;
-                $flat = imagecreatetruecolor(imagesx($img), imagesy($img));
-                $white = imagecolorallocate($flat, 255, 255, 255);
-                imagefill($flat, 0, 0, $white);
-                imagecopy($flat, $img, 0, 0, 0, 0, imagesx($img), imagesy($img));
-                ob_start();
-                imagejpeg($flat, null, 90);
-                $bytes = ob_get_clean();
-                imagedestroy($img);
-                imagedestroy($flat);
-                if ($bytes !== false && $bytes !== '') {
-                    return ['bytes' => $bytes, 'width' => (int)$info[0], 'height' => (int)$info[1]];
-                }
-            }
-        }
-        return null;
+        $logo = self::brandLogo();
+        return $logo === null ? null : self::pdfImageBytes($logo['path']);
+    }
+
+    /** Product thumbnail for the invoice table, or null when no image. */
+    private static function pdfProductImage($imageFile)
+    {
+        static $cache = [];
+        $imageFile = trim((string)$imageFile);
+        if ($imageFile === '' || !defined('DIR_FS_CATALOG')) return null;
+        if (array_key_exists($imageFile, $cache)) return $cache[$imageFile];
+        $dir = defined('DIR_WS_IMAGES') ? DIR_WS_IMAGES : 'images/';
+        $base = realpath(DIR_FS_CATALOG . $dir);
+        $path = $base === false ? false : realpath($base . '/' . $imageFile);
+        // Never follow a stored image path outside the images folder.
+        $result = ($path !== false && strpos($path, $base) === 0)
+            ? self::pdfImageBytes($path, 160) : null;
+        $cache[$imageFile] = $result;
+        return $result;
     }
 
     /**
@@ -991,7 +1197,9 @@ Payment method: " . $o['payment_method'] . "
         $paidInFull = $balance <= 0.004;
 
         $items = [];
-        $pr = self::q("SELECT * FROM " . TABLE_ORDERS_PRODUCTS . " WHERE orders_id = $ordersId ORDER BY orders_products_id");
+        $pr = self::q("SELECT op.*, p.products_image AS _product_image FROM " . TABLE_ORDERS_PRODUCTS . " op"
+            . " LEFT JOIN " . (defined('TABLE_PRODUCTS') ? TABLE_PRODUCTS : self::pfx() . 'products') . " p ON p.products_id = op.products_id"
+            . " WHERE op.orders_id = $ordersId ORDER BY op.orders_products_id");
         while (!$pr->EOF) {
             $it = $pr->fields;
             $attrs = [];
@@ -1025,13 +1233,23 @@ Payment method: " . $o['payment_method'] . "
             $content = '';
             $y = 744.0;
         };
-        $text = static function ($x, $yy, $s, $size = 10, $bold = false, $gray = 0.0) use (&$content) {
-            $content .= sprintf("BT /%s %.1F Tf %.3F g %.1F %.1F Td (%s) Tj ET\n",
-                $bold ? 'F2' : 'F1', $size, $gray, $x, $yy, self::pdfEscape($s));
+        // $color: [r,g,b] 0-1, or null for the legacy gray level.
+        $text = static function ($x, $yy, $s, $size = 10, $bold = false, $gray = 0.0, $color = null) use (&$content) {
+            $fill = $color !== null
+                ? sprintf('%.3F %.3F %.3F rg', $color[0], $color[1], $color[2])
+                : sprintf('%.3F g', $gray);
+            $content .= sprintf("BT /%s %.1F Tf %s %.1F %.1F Td (%s) Tj ET\n",
+                $bold ? 'F2' : 'F1', $size, $fill, $x, $yy, self::pdfEscape($s));
         };
-        $textRight = static function ($xRight, $yy, $s, $size = 10, $bold = false, $gray = 0.0) use ($text) {
-            $text($xRight - self::pdfWidth($s, $size, $bold), $yy, $s, $size, $bold, $gray);
+        $textRight = static function ($xRight, $yy, $s, $size = 10, $bold = false, $gray = 0.0, $color = null) use ($text) {
+            $text($xRight - self::pdfWidth($s, $size, $bold), $yy, $s, $size, $bold, $gray, $color);
         };
+        $rect = static function ($x, $yy, $w, $h, $color) use (&$content) {
+            $content .= sprintf("%.3F %.3F %.3F rg %.1F %.1F %.1F %.1F re f 0 g\n",
+                $color[0], $color[1], $color[2], $x, $yy, $w, $h);
+        };
+        $navy = [0x17 / 255, 0x3f / 255, 0x63 / 255];
+        $white = [1.0, 1.0, 1.0];
         $line = static function ($x1, $yy, $x2, $gray = 0.8, $width = 0.7) use (&$content) {
             $content .= sprintf("%.3F G %.1F w %.1F %.1F m %.1F %.1F l S\n", $gray, $width, $x1, $yy, $x2, $yy);
         };
@@ -1040,31 +1258,64 @@ Payment method: " . $o['payment_method'] . "
         };
 
         $logo = self::pdfLogo();
-        $newPage();
-        // Header: store logo left (text fallback), INVOICE right
-        $textRight($right, $y, 'INVOICE', 22, true);
-        if ($logo !== null) {
-            $logoW = 330.0;
-            $logoH = $logoW * $logo['height'] / max(1, $logo['width']);
-            if ($logoH > 66.0) { $logoH = 66.0; $logoW = $logoH * $logo['width'] / max(1, $logo['height']); }
-            $logoTop = $y + 8;
-            $content .= sprintf("q %.1F 0 0 %.1F %.1F %.1F cm /Im1 Do Q\n",
-                $logoW, $logoH, $left, $logoTop - $logoH);
-            $y = $logoTop - $logoH - 4;
-        } else {
-            $text($left, $y, $store, 16, true);
-            $y -= 16;
-            foreach (self::pdfWrap($storeAddress, 9.5, 300) as $addrLine) {
-                if ($addrLine !== '') $text($left, $y, $addrLine, 9.5, false, 0.3);
-                $y -= 12;
+        // Product thumbnails, deduped: name => image, plus per-line map.
+        $pdfImages = [];   // XObject name => ['bytes','width','height']
+        $itemImageName = []; // orders_products_id => XObject name
+        if ($logo !== null) $pdfImages['Im1'] = $logo;
+        $imgSeq = 1;
+        $seenImage = [];
+        foreach ($items as $it) {
+            $thumb = self::pdfProductImage($it['_product_image'] ?? '');
+            if ($thumb === null) continue;
+            $key = md5($thumb['bytes']);
+            if (!isset($seenImage[$key])) {
+                $imgSeq++;
+                $seenImage[$key] = 'Im' . $imgSeq;
+                $pdfImages[$seenImage[$key]] = $thumb;
             }
+            $itemImageName[(int)$it['orders_products_id']] = $seenImage[$key];
         }
-        $textRight($right, 728, 'Order #' . $ordersId, 11, true);
-        if ($datePurchased !== '') $textRight($right, 714, $datePurchased, 10, false, 0.3);
+        $newPage();
+        // Header: store name/address/phone left, logo right, then the
+        // invoice title/order/badge stacked under the logo.
+        $headerTop = $y + 8;
+        $text($left, $y, $store, 16, true, 0.0, $navy);
+        $leftY = $y - 16;
+        foreach (self::brandAddressLines() as $addrLine) {
+            $text($left, $leftY, $addrLine, 9.5, false, 0.3);
+            $leftY -= 12;
+        }
+        $phone = self::storePhone();
+        if ($phone !== '') {
+            $text($left, $leftY, $phone, 9.5, false, 0.3);
+            $leftY -= 12;
+        }
+        $rightY = $headerTop;
+        if ($logo !== null) {
+            $logoW = 210.0;
+            $logoH = $logoW * $logo['height'] / max(1, $logo['width']);
+            if ($logoH > 64.0) { $logoH = 64.0; $logoW = $logoH * $logo['width'] / max(1, $logo['height']); }
+            $content .= sprintf("q %.1F 0 0 %.1F %.1F %.1F cm /Im1 Do Q\n",
+                $logoW, $logoH, $right - $logoW, $rightY - $logoH);
+            $rightY -= $logoH + 6;
+        }
+        $rightY -= 16;
+        $textRight($right, $rightY, 'INVOICE', 20, true, 0.0, $navy);
+        $rightY -= 16;
+        $textRight($right, $rightY, 'Order #' . $ordersId, 11, true);
+        if ($datePurchased !== '') {
+            $rightY -= 14;
+            $textRight($right, $rightY, $datePurchased, 10, false, 0.3);
+        }
+        // Balance badge: filled pill, white bold text.
         $badge = $paidInFull ? 'PAID IN FULL' : 'BALANCE DUE ' . self::money($balance);
-        $textRight($right, 698, $badge, 11, true, $paidInFull ? 0.25 : 0.0);
-        $y = min($y, 690);
-        $line($left, $y, $right, 0.55, 1.1);
+        $badgeW = self::pdfWidth($badge, 10.5, true) + 24;
+        $rightY -= 26;
+        $rect($right - $badgeW, $rightY - 5, $badgeW, 20,
+            $paidInFull ? [0x1b / 255, 0x6e / 255, 0x2a / 255] : [0xb0 / 255, 0x00, 0x20 / 255]);
+        $textRight($right - 12, $rightY, $badge, 10.5, true, 0.0, $white);
+        $y = min($leftY, $rightY - 8) - 4;
+        $rect($left, $y, $right - $left, 2.2, $navy);
         $y -= 20;
 
         // Billed to / Deliver to
@@ -1072,8 +1323,8 @@ Payment method: " . $o['payment_method'] . "
         $billLines = self::pdfAddressLines($o, 'billing_');
         $delLines = self::pdfAddressLines($o, 'delivery_');
         if ($delLines === []) $delLines = $billLines;
-        $text($left, $y, 'Billed to', 10.5, true);
-        $text($left + 266, $y, 'Deliver to', 10.5, true);
+        $text($left, $y, 'Billed to', 10.5, true, 0.0, $navy);
+        $text($left + 266, $y, 'Deliver to', 10.5, true, 0.0, $navy);
         $y -= 14;
         $addrStartY = $y;
         foreach ($billLines as $addrLine) {
@@ -1100,52 +1351,78 @@ Payment method: " . $o['payment_method'] . "
         }
         $y -= 8;
 
-        // Items table
-        $itemX = $left;
-        $qtyRight = 404.0;
-        $priceRight = 484.0;
+        // Items table: image / qty / item / model / price / total,
+        // navy header row with white text.
+        $imgX = $left + 4;
+        $qtyRight = 132.0;
+        $itemX = 140.0;
+        $modelX = 338.0;
+        $priceRight = 492.0;
         $totalRight = $right;
-        $drawItemsHeader = static function () use (&$content, &$y, $left, $right, $text, $textRight, $qtyRight, $priceRight, $totalRight) {
-            $content .= sprintf("0.92 g %.1F %.1F %.1F 18 re f 0 g\n", $left, $y - 5, $right - $left);
-            $text($left + 4, $y, 'Item', 10, true);
-            $textRight($qtyRight, $y, 'Qty', 10, true);
-            $textRight($priceRight, $y, 'Price', 10, true);
-            $textRight($totalRight - 4, $y, 'Total', 10, true);
-            $y -= 22;
+        $drawItemsHeader = static function () use (&$content, &$y, $left, $right, $text, $textRight, $rect, $navy, $white, $imgX, $qtyRight, $itemX, $modelX, $priceRight, $totalRight) {
+            $rect($left, $y - 5, $right - $left, 20, $navy);
+            $text($imgX, $y, 'IMAGE', 8.5, true, 0.0, $white);
+            $textRight($qtyRight, $y, 'QTY', 8.5, true, 0.0, $white);
+            $text($itemX, $y, 'ITEM', 8.5, true, 0.0, $white);
+            $text($modelX, $y, 'MODEL', 8.5, true, 0.0, $white);
+            $textRight($priceRight, $y, 'PRICE', 8.5, true, 0.0, $white);
+            $textRight($totalRight - 4, $y, 'TOTAL', 8.5, true, 0.0, $white);
+            $y -= 24;
         };
-        $ensure(40);
+        $ensure(44);
         $drawItemsHeader();
+        $rowIndex = 0;
         foreach ($items as $it) {
             $qty = (float)$it['products_quantity'];
             $lineTotal = round((float)$it['final_price'] * $qty + (float)$it['onetime_charges'], 2);
-            $nameLines = self::pdfWrap((string)$it['products_name'], 10, 300, true);
-            $subLines = [];
-            $model = trim((string)$it['products_model']);
-            if ($model !== '') $subLines[] = 'Model: ' . $model;
-            foreach ($it['_attrs'] as $attr) $subLines[] = $attr;
+            $nameLines = self::pdfWrap((string)$it['products_name'], 10, 188, true);
             $wrappedSubs = [];
-            foreach ($subLines as $sub) {
-                foreach (self::pdfWrap($sub, 8.5, 300) as $wrapped) $wrappedSubs[] = $wrapped;
+            foreach ($it['_attrs'] as $attr) {
+                foreach (self::pdfWrap($attr, 8.5, 188) as $wrapped) $wrappedSubs[] = $wrapped;
             }
-            $rowH = max(15, count($nameLines) * 12.5 + count($wrappedSubs) * 10.5 + 5);
+            $modelLines = self::pdfWrap(trim((string)$it['products_model']), 8.5, 84);
+            $imgName = $itemImageName[(int)$it['orders_products_id']] ?? null;
+            $textH = count($nameLines) * 12.5 + count($wrappedSubs) * 10.5;
+            $rowH = max($imgName !== null ? 44 : 16, $textH + 6, count($modelLines) * 10.5 + 6);
             if ($y - $rowH < 56) {
                 $newPage();
                 $drawItemsHeader();
             }
+            if ($rowIndex % 2 === 1) {
+                $rect($left, $y - $rowH + 8, $right - $left, $rowH, [0xf4 / 255, 0xf8 / 255, 0xfc / 255]);
+            }
+            if ($imgName !== null) {
+                $thumb = $pdfImages[$imgName];
+                $box = 40.0;
+                $scale = min($box / max(1, $thumb['width']), $box / max(1, $thumb['height']));
+                $iw = $thumb['width'] * $scale;
+                $ih = $thumb['height'] * $scale;
+                $content .= sprintf("q %.1F 0 0 %.1F %.1F %.1F cm /%s Do Q\n",
+                    $iw, $ih, $imgX + ($box - $iw) / 2, $y + 8 - $ih, $imgName);
+            } else {
+                $rect($imgX, $y - 34, 42, 42, [0xee / 255, 0xf3 / 255, 0xf8 / 255]);
+                $text($imgX + 17, $y - 18, '-', 14, false, 0.55);
+            }
             $rowY = $y;
             foreach ($nameLines as $nameLine) {
-                $text($itemX + 4, $rowY, $nameLine, 10, true);
+                $text($itemX, $rowY, $nameLine, 10, true);
                 $rowY -= 12.5;
             }
             foreach ($wrappedSubs as $subLine) {
-                $text($itemX + 4, $rowY, $subLine, 8.5, false, 0.35);
+                $text($itemX, $rowY, $subLine, 8.5, false, 0.35);
                 $rowY -= 10.5;
+            }
+            $modelY = $y;
+            foreach ($modelLines as $modelLine) {
+                if ($modelLine !== '') $text($modelX, $modelY, $modelLine, 8.5, false, 0.25);
+                $modelY -= 10.5;
             }
             $textRight($qtyRight, $y, self::receiptQty($qty), 10);
             $textRight($priceRight, $y, self::money($it['final_price']), 10);
             $textRight($totalRight - 4, $y, self::money($lineTotal), 10, true);
             $y -= $rowH;
             $line($left, $y + 4, $right, 0.88, 0.5);
+            $rowIndex++;
         }
         $y -= 6;
 
@@ -1159,19 +1436,21 @@ Payment method: " . $o['payment_method'] . "
         }
         $totalsRows[] = ['Amount paid', self::money($summary['applied']), false];
         $totalsRows[] = ['Balance due', self::money(max(0, $balance)), true];
+        // Keep the totals block together instead of orphaning Balance due.
+        $ensure(min(190, count($totalsRows) * 16 + 8));
         foreach ($totalsRows as [$title, $value, $isTotal]) {
             $size = $isTotal ? 11 : 10;
             // Wrap long titles (freight lines) inside the page instead of
             // running off the left edge; value stays on the first line.
             $titleLines = self::pdfWrap($title, $size, 330, $isTotal);
             $ensure(count($titleLines) * 13 + 6);
-            if ($isTotal) $line(364, $y + 11, $right, 0.55, 0.9);
+            if ($isTotal) $rect(364, $y + 11, $right - 364, 1.6, $navy);
             $rowY = $y;
             foreach ($titleLines as $titleLine) {
-                $textRight($priceRight, $rowY, $titleLine, $size, $isTotal);
+                $textRight($priceRight, $rowY, $titleLine, $size, $isTotal, 0.0, $isTotal ? $navy : null);
                 $rowY -= 13;
             }
-            $textRight($totalRight - 4, $y, $value, $size, $isTotal);
+            $textRight($totalRight - 4, $y, $value, $size, $isTotal, 0.0, $isTotal ? $navy : null);
             $y = $rowY - 2;
         }
         $y -= 8;
@@ -1190,7 +1469,7 @@ Payment method: " . $o['payment_method'] . "
         }
         if ($payRows !== []) {
             $ensure(30 + count($payRows) * 13);
-            $text($left, $y, 'Payments', 11, true);
+            $text($left, $y, 'Payments', 11, true, 0.0, $navy);
             $y -= 16;
             foreach ($payRows as [$when, $label, $amount]) {
                 $labelLines = self::pdfWrap($label, 9.5, 310);
@@ -1236,21 +1515,25 @@ Payment method: " . $o['payment_method'] . "
         $objects[2] = '<< /Type /Pages /Kids [' . implode(' ', $kids) . '] /Count ' . count($pages) . ' >>';
         $objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
         $objects[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
-        $logoObj = null;
-        if ($logo !== null) {
-            $logoObj = $nextObj;
+        $imageObjs = [];
+        foreach ($pdfImages as $imgName => $img) {
+            $imageObjs[$imgName] = $nextObj;
+            $objects[$nextObj] = '<< /Type /XObject /Subtype /Image /Width ' . $img['width']
+                . ' /Height ' . $img['height'] . ' /ColorSpace /DeviceRGB /BitsPerComponent 8'
+                . ' /Filter /DCTDecode /Length ' . strlen($img['bytes']) . " >>\nstream\n"
+                . $img['bytes'] . "\nendstream";
             $nextObj++;
-            $objects[$logoObj] = '<< /Type /XObject /Subtype /Image /Width ' . $logo['width']
-                . ' /Height ' . $logo['height'] . ' /ColorSpace /DeviceRGB /BitsPerComponent 8'
-                . ' /Filter /DCTDecode /Length ' . strlen($logo['bytes']) . " >>\nstream\n"
-                . $logo['bytes'] . "\nendstream";
+        }
+        $xobjectDict = '';
+        foreach ($imageObjs as $imgName => $objNum) {
+            $xobjectDict .= ' /' . $imgName . ' ' . $objNum . ' 0 R';
         }
         foreach ($pages as $i => $pageContent) {
             $pageObj = $pageObjNums[$i];
             $streamObj = $pageObj + 1;
             $objects[$pageObj] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
                 . '/Resources << /Font << /F1 3 0 R /F2 4 0 R >>'
-                . ($logoObj !== null ? ' /XObject << /Im1 ' . $logoObj . ' 0 R >>' : '')
+                . ($xobjectDict !== '' ? ' /XObject <<' . $xobjectDict . ' >>' : '')
                 . ' >> /Contents ' . $streamObj . ' 0 R >>';
             $objects[$streamObj] = '<< /Length ' . strlen($pageContent) . " >>\nstream\n" . $pageContent . 'endstream';
         }
@@ -1274,6 +1557,8 @@ Payment method: " . $o['payment_method'] . "
             'bytes' => $pdf,
             'order' => $o,
             'summary' => $summary,
+            'items' => $items,
+            'totals' => $totals,
         ];
     }
 
@@ -1325,16 +1610,25 @@ Payment method: " . $o['payment_method'] . "
             ? 'This invoice is paid in full.'
             : 'Balance due: ' . self::money($balance) . '.';
         $subject = 'Invoice - Order #' . $ordersId . ' - ' . $store;
+        $addrText = implode(', ', self::brandAddressLines());
+        $phone = self::storePhone();
         $text = 'Hello ' . $o['customers_name'] . ",\n\n"
             . 'Attached is your invoice (PDF) for order #' . $ordersId . ' from ' . $store . ".\n"
             . $balanceLine . "\n\n"
-            . 'Thank you for your business.' . "\n";
-        $html = '<h1 style="margin:4px 0 8px;font-size:22px;color:#000066">Invoice</h1>'
+            . 'Thank you for your business.' . "\n"
+            . $store . ($addrText !== '' ? "\n" . $addrText : '') . ($phone !== '' ? "\n" . $phone : '') . "\n";
+        $datePurchased = !empty($o['date_purchased']) ? date('F j, Y', strtotime($o['date_purchased'])) : '';
+        $html = self::brandHeaderHtml('Invoice',
+                'Order #' . $ordersId . ($datePurchased !== '' ? ' - ' . $datePurchased : ''),
+                self::badgeHtml($balance))
             . '<p style="margin:0 0 10px">Hello ' . self::e($o['customers_name']) . ',</p>'
-            . '<p style="margin:0 0 10px">Attached is your invoice (PDF) for <strong>order #'
-            . $ordersId . '</strong> from ' . self::e($store) . '.</p>'
-            . '<p style="margin:0 0 10px"><strong>' . self::e($balanceLine) . '</strong></p>'
-            . '<p style="margin:0">Thank you for your business.</p>';
+            . '<p style="margin:0 0 12px">Attached is your invoice (PDF) for <strong>order #'
+            . $ordersId . '</strong> from ' . self::e($store) . '. '
+            . '<strong>' . self::e($balanceLine) . '</strong></p>'
+            . self::itemsTableHtml($invoice['items'] ?? [])
+            . self::totalsTableHtml($invoice['totals'] ?? [], $invoice['summary'])
+            . '<p style="margin:0">Thank you for your business.</p>'
+            . self::brandFooterHtml('Questions about this invoice?');
         $attachments = [[
             'raw_data' => $invoice['bytes'],
             'name' => $invoice['filename'],
@@ -1563,20 +1857,11 @@ Payment method: " . $o['payment_method'] . "
         }
         $preview = '';
         if ($receipt !== null) {
-            // Store email header image: current name first, legacy
-            // pre-rename filename as fallback when that is what the
-            // store has on disk.
-            $logoFile = 'email/header-zenx.jpg';
-            if (defined('DIR_FS_CATALOG')) {
-                foreach (['email/header-zenx.jpg', 'email/header.jpg'] as $candidate) {
-                    if (is_file(DIR_FS_CATALOG . $candidate)) { $logoFile = $candidate; break; }
-                }
-            }
-            $logo = (defined('HTTP_CATALOG_SERVER') ? HTTP_CATALOG_SERVER : '')
-                . (defined('DIR_WS_CATALOG') ? DIR_WS_CATALOG : '/') . $logoFile;
+            // The receipt fragment carries its own branded header
+            // (store name/address/phone + logo), so the preview shows
+            // it as-is in a light holder.
             $preview = '<details style="margin-top:8px"><summary class="btn btn-default btn-sm" style="cursor:pointer;font-weight:600;display:inline-block;padding:6px 16px;border:1px solid #8aa5bd;border-radius:999px;background:#e8eff6;color:#173a56;list-style:none">Preview sales receipt email</summary>'
-                . '<div style="background:#fff;border:1px solid #c9d4e0;border-radius:6px;padding:14px 18px;margin-top:8px;max-width:680px">'
-                . '<img src="' . self::e($logo) . '" alt="' . self::e(defined('STORE_NAME') ? STORE_NAME : 'Store') . '" width="550" height="110" style="max-width:100%;height:auto">'
+                . '<div style="background:#fff;color:#172b3a;border:1px solid #c9d4e0;border-radius:6px;padding:14px 18px;margin-top:8px;max-width:680px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.45">'
                 . $receipt['html'] . '</div></details>';
         }
         return '<form method="post" action="' . zen_href_link(FILENAME_ORDERS, 'oID=' . $ordersId . '&action=edit') . '" '
@@ -1856,25 +2141,26 @@ Payment method: " . $o['payment_method'] . "
         $timing = $isVoid
             ? 'The charge was cancelled before settlement, so you will not be charged. If you see a pending hold from us, your bank should release it within 3-5 business days.'
             : 'Please allow 3-5 business days for the refund to appear, depending on your bank or PayPal.';
-        $html = '<h1 style="margin:4px 0 2px;font-size:24px;color:#000066">' . $title . '</h1>'
-            . '<p style="margin:0 0 10px;color:#43586b">Order #' . $ordersId . '</p>'
+        $html = self::brandHeaderHtml($title, 'Order #' . $ordersId,
+                '<span style="display:inline-block;background:#173f63;color:#ffffff;font-weight:bold;padding:5px 14px;border-radius:999px;font-size:13px">'
+                . self::e($amt) . '</span>')
             . '<p style="margin:0 0 12px">Hello ' . self::e($o->fields['customers_name']) . ',</p>'
-            . '<p style="margin:0 0 12px">We have ' . ($isVoid ? 'voided' : 'refunded') . ' <strong>' . $amt
-            . '</strong> for order #' . $ordersId . ' to ' . self::e($method) . '.</p>'
+            . '<div style="background:#eaf1f8;border-left:4px solid #173f63;border-radius:0 6px 6px 0;padding:12px 14px;margin:0 0 12px">'
+            . 'We have ' . ($isVoid ? 'voided' : 'refunded') . ' <strong style="color:#173f63;font-size:16px">' . $amt
+            . '</strong> for order #' . $ordersId . ' to ' . self::e($method) . '.</div>'
             . ($partialNote !== '' ? '<p style="margin:0 0 12px">' . self::e($partialNote) . '</p>' : '')
-            . '<p style="margin:0 0 12px">' . self::e($timing) . '</p>'
-            . '<p style="margin:0 0 4px">Questions?' . ($phone !== '' ? ' Call us at <strong>' . self::e($phone) . '</strong> or reply' : ' Reply') . ' to this email.</p>'
-            . '<p style="margin:0;color:#43586b">' . self::e($store) . '</p>';
-        $text = strtoupper($title) . "\n" . $store . "\n" . ($phone !== '' ? $phone . "
-" : '') . "
-"
+            . '<p style="margin:0 0 4px">' . self::e($timing) . '</p>'
+            . self::brandFooterHtml('Questions?');
+        $addrText = implode(', ', self::brandAddressLines());
+        $text = strtoupper($title) . "\n" . $store
+            . ($addrText !== '' ? "\n" . $addrText : '')
+            . ($phone !== '' ? "\n" . $phone : '') . "\n\n"
             . 'Hello ' . $o->fields['customers_name'] . ",\n\n"
             . 'We have ' . ($isVoid ? 'voided' : 'refunded') . ' ' . $amt . ' for order #' . $ordersId
             . ' to ' . $method . ".\n\n"
             . ($partialNote !== '' ? $partialNote . "\n\n" : '')
             . $timing . "\n\n"
-            . "Questions?" . ($phone !== '' ? " Call us at $phone or reply" : " Reply") . " to this email.
-"
+            . "Questions?" . ($phone !== '' ? " Call us at $phone or reply" : " Reply") . " to this email.\n"
             . $store . "\n";
         $subject = ($isVoid ? 'Void' : 'Refund') . ' - Order #' . $ordersId . ' - ' . $store;
         try {

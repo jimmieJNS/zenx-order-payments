@@ -125,7 +125,7 @@ body.zenx-admin-skin.zenx-dark .zenx-op-admin .zop-savebar.zop-dirty-on .zop-dir
 <body>
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zenx-op-admin">
-  <h1 class="h3">zenX Order Payments <small class="text-muted">v1.0.14</small></h1>
+  <h1 class="h3">zenX Order Payments <small class="text-muted">v1.0.15</small></h1>
   <p class="text-muted">Record later customer payments and refunds on <strong>Customers &rarr; Orders &rarr; Edit</strong>,
      in the <strong>Order Payments</strong> panel under the order totals.</p>
 
