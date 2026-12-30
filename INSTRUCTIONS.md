@@ -157,3 +157,8 @@ field and nothing is recorded, in Record Payment, Record Refund and
 the gateway refund forms alike. It is never saved as a different
 amount. Accented letters (Façade, Côté) print correctly on the
 invoice PDF and sales receipt.
+
+
+## v1.0.14 (2026-12-30)
+
+- Direct-access guards: opening a plugin PHP file by its web address now shows "Illegal Access" instead of a server error.

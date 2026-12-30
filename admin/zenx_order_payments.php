@@ -1,4 +1,5 @@
 <?php
+if (!defined('IS_ADMIN_FLAG') && !is_file('includes/application_top.php')) { die('Illegal Access'); }
 /** zenX Order Payments — settings + audit. Recording happens on Orders > Edit. */
 require 'includes/application_top.php';
 global $db, $messageStack;
@@ -124,7 +125,7 @@ body.zenx-admin-skin.zenx-dark .zenx-op-admin .zop-savebar.zop-dirty-on .zop-dir
 <body>
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zenx-op-admin">
-  <h1 class="h3">zenX Order Payments <small class="text-muted">v1.0.13</small></h1>
+  <h1 class="h3">zenX Order Payments <small class="text-muted">v1.0.14</small></h1>
   <p class="text-muted">Record later customer payments and refunds on <strong>Customers &rarr; Orders &rarr; Edit</strong>,
      in the <strong>Order Payments</strong> panel under the order totals.</p>
 
