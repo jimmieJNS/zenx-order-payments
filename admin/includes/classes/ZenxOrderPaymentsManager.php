@@ -80,7 +80,55 @@ class ZenxOrderPaymentsManager
 
     private static function sqlStr($s)
     {
-        return "'" . str_replace("'", "''", (string)$s) . "'";
+        return "'" . str_replace(['\\', "'"], ['\\\\', "''"], self::str($s)) . "'";
+    }
+
+    /** Scalar request/DB value as string; arrays/objects become '' (never a warning). */
+    public static function str($v)
+    {
+        return is_scalar($v) ? (string)$v : '';
+    }
+
+    /** Cut to a column length without splitting a UTF-8 character. */
+    private static function cut($s, $len)
+    {
+        $s = self::str($s);
+        return function_exists('mb_substr') ? mb_substr($s, 0, $len, 'UTF-8') : substr($s, 0, $len);
+    }
+
+    /**
+     * Read a typed money amount strictly. Readable: 12, 12.5, 12.50,
+     * 1,250.00, $12.50, $ 12.50. Anything whose shape is unclear
+     * (1.234,50 / 12,50 / 12.5O / 12 50 / 1e3 / 10.999 / -5 / empty)
+     * is refused with a message naming the field - never saved as a
+     * different amount. Returns [ok, value, message].
+     */
+    public static function parseAmount($raw, $field = 'Amount')
+    {
+        $typed = trim(self::str($raw));
+        $show = $typed === '' ? '(blank)' : '"' . self::cut($typed, 40) . '"';
+        $refuse = static function ($why) use ($field, $show) {
+            return [false, 0.0, $field . ' ' . $show . ' ' . $why
+                . ' Type it like 12.50 (thousands commas are fine, like 1,250.00). Nothing was recorded.'];
+        };
+        if ($typed === '') {
+            return $refuse('is empty and could not be read.');
+        }
+        $v = $typed;
+        if (strpos($v, '$') === 0) {
+            $v = trim(substr($v, 1));
+        }
+        if (!preg_match('/^(?:[1-9]\d{0,2}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/', $v)) {
+            return $refuse('could not be read as an amount.');
+        }
+        $amount = round((float)str_replace(',', '', $v), 2);
+        if ($amount <= 0) {
+            return [false, 0.0, $field . ' must be more than $0.00. Nothing was recorded.'];
+        }
+        if ($amount > 9999999999.99) {
+            return $refuse('is too large to record.');
+        }
+        return [true, $amount, ''];
     }
 
     public static function ensureSchema()
@@ -211,6 +259,7 @@ class ZenxOrderPaymentsManager
         if ($o->EOF) {
             return null;
         }
+        self::syncGatewayLedger($o->fields);
         $payments = [];
         $r = self::q("SELECT * FROM {$p}zenx_order_payments WHERE orders_id = $ordersId ORDER BY date_posted, payment_id");
         while (!$r->EOF) {
@@ -233,6 +282,12 @@ class ZenxOrderPaymentsManager
         }
         $total = round((float)$o->fields['order_total'], 2);
         $applied = round($paid - $refunded, 2);
+        $balance = round($total - $applied, 2);
+        if (!isset($o->fields['balance_due']) || $o->fields['balance_due'] === null || $o->fields['balance_due'] === ''
+            || abs($balance - round((float)$o->fields['balance_due'], 2)) > 0.004) {
+            self::q("UPDATE " . TABLE_ORDERS . " SET balance_due = " . number_format($balance, 2, '.', '') . " WHERE orders_id = $ordersId");
+            $o->fields['balance_due'] = $balance;
+        }
         return [
             'order' => $o->fields,
             'payments' => $payments,
@@ -241,9 +296,114 @@ class ZenxOrderPaymentsManager
             'paid' => round($paid, 2),
             'refunded' => round($refunded, 2),
             'applied' => $applied,
-            'balance' => round($total - $applied, 2),
+            'balance' => $balance,
             'stored_balance' => round((float)$o->fields['balance_due'], 2),
         ];
+    }
+
+
+    /**
+     * v1.0.11: ledger approved Authorize.Net gateway transactions
+     * that checkout captured but nobody recorded, so Amount paid /
+     * Balance due (panel and invoice PDF) match reality instead of
+     * showing $0 paid on a paid order. Runs from summary(), i.e.
+     * whenever the panel/invoice is viewed; each transaction is
+     * ledgered once (dedupe by TransID in the reference, or by
+     * amount + card last-4 for rows recorded by hand/POS before
+     * this sync existed). Held-for-review (response 4) and
+     * auth-only transactions are not money received and are
+     * skipped. Ledger + audit only - no Zen Books entry (the sale
+     * itself is already in the books; books entries here are for
+     * refunds recorded through this panel).
+     */
+    private static function syncGatewayLedger(array $order): void
+    {
+        try {
+            $ordersId = (int)$order['orders_id'];
+            $p = self::pfx();
+            $table = $p . 'authorizenet_accept';
+            if (self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $table) . "'")->EOF) {
+                return;
+            }
+            $txns = [];
+            $r = self::q("SELECT * FROM {$table} WHERE orders_id = $ordersId AND response_code = 1 ORDER BY id");
+            while (!$r->EOF) {
+                $txns[] = $r->fields;
+                $r->MoveNext();
+            }
+            if (!$txns) {
+                return;
+            }
+            $existingPay = [];
+            $r = self::q("SELECT payment_number, payment_amount FROM {$p}zenx_order_payments WHERE orders_id = $ordersId");
+            while (!$r->EOF) {
+                $existingPay[] = $r->fields;
+                $r->MoveNext();
+            }
+            $existingRef = [];
+            $r = self::q("SELECT refund_number, refund_amount FROM {$p}zenx_order_refunds WHERE orders_id = $ordersId");
+            while (!$r->EOF) {
+                $existingRef[] = $r->fields;
+                $r->MoveNext();
+            }
+            $already = static function (array $rows, string $numKey, string $amtKey, string $transId, float $amount, string $last4): bool {
+                foreach ($rows as $row) {
+                    $num = (string)$row[$numKey];
+                    if ($transId !== '' && strpos($num, $transId) !== false) {
+                        return true;
+                    }
+                    if ($last4 !== '' && abs(round((float)$row[$amtKey], 2) - $amount) < 0.005
+                        && strpos($num, $last4) !== false) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            foreach ($txns as $t) {
+                $type = (string)$t['transaction_type'];
+                $isCapture = $type === 'authCaptureTransaction';
+                $isRefund = $type === 'refundTransaction' || $type === 'voidTransaction';
+                if (!$isCapture && !$isRefund) {
+                    continue;
+                }
+                $amount = round((float)$t['amount'], 2);
+                if ($amount <= 0) {
+                    continue;
+                }
+                $transId = (string)$t['trans_id'];
+                $last4 = substr(preg_replace('/\D/', '', (string)$t['account_number']), -4);
+                $brand = trim((string)$t['account_type']);
+                $reference = self::cut(trim(($brand !== '' ? $brand . ' ' : '')
+                    . ($last4 !== '' ? 'XXXX' . $last4 . ' ' : '') . $transId), 32);
+                $when = !empty($t['date_added']) && $t['date_added'] > '2001-01-01'
+                    ? (string)$t['date_added'] : date('Y-m-d H:i:s');
+                $name = self::cut($order['customers_name'] ?? '', 40);
+                if ($isCapture) {
+                    if ($already($existingPay, 'payment_number', 'payment_amount', $transId, $amount, $last4)) {
+                        continue;
+                    }
+                    self::q("INSERT INTO {$p}zenx_order_payments (orders_id, payment_number, payment_name, payment_amount, payment_type, date_posted, last_modified, purchase_order_id)
+                        VALUES ($ordersId, " . self::sqlStr($reference) . ", " . self::sqlStr($name) . ", "
+                        . number_format($amount, 2, '.', '') . ", 'Credit Card', " . self::sqlStr($when) . ", NOW(), 0)");
+                    $existingPay[] = ['payment_number' => $reference, 'payment_amount' => $amount];
+                    self::audit($ordersId, 'gateway_sync_payment', 'Credit Card', $amount, $reference, 0, 0,
+                        'Authorize.Net capture auto-recorded (TransID ' . $transId . ')', '');
+                } else {
+                    if ($already($existingRef, 'refund_number', 'refund_amount', $transId, $amount, $last4)) {
+                        continue;
+                    }
+                    self::q("INSERT INTO {$p}zenx_order_refunds (payment_id, orders_id, refund_number, refund_name, refund_amount, refund_type, date_posted, last_modified)
+                        VALUES (0, $ordersId, " . self::sqlStr($reference) . ", " . self::sqlStr($name) . ", "
+                        . number_format($amount, 2, '.', '') . ", 'Credit Card', " . self::sqlStr($when) . ", NOW())");
+                    $existingRef[] = ['refund_number' => $reference, 'refund_amount' => $amount];
+                    self::audit($ordersId, 'gateway_sync_refund', 'Credit Card', $amount, $reference, 0, 0,
+                        'Authorize.Net ' . ($type === 'voidTransaction' ? 'void' : 'refund')
+                        . ' auto-recorded (TransID ' . $transId . ')', '');
+                }
+            }
+        } catch (Throwable $e) {
+            // Display must never fatal because the gateway mirror is absent.
+        }
     }
 
     /** Recalculate from the ledger and store orders.balance_due. Returns balance. */
@@ -260,17 +420,18 @@ class ZenxOrderPaymentsManager
     private static function audit($ordersId, $action, $tender, $amount, $reference, $before, $after, $detail, $idemKey)
     {
         $adminId = (int)($_SESSION['admin_id'] ?? 0);
-        $adminName = (string)($_SESSION['admin_name'] ?? '');
+        $adminName = self::cut($_SESSION['admin_name'] ?? '', 100);
         self::q("INSERT INTO " . self::pfx() . "zenx_order_payments_audit
             (orders_id, admin_id, admin_name, action, tender, amount, reference, balance_before, balance_after, detail, idempotency_key, created_at)
             VALUES (" . (int)$ordersId . ", $adminId, " . self::sqlStr($adminName) . ", " . self::sqlStr($action) . ", "
-            . self::sqlStr($tender) . ", " . number_format((float)$amount, 2, '.', '') . ", " . self::sqlStr($reference) . ", "
+            . self::sqlStr(self::cut($tender, 30)) . ", " . number_format((float)$amount, 2, '.', '') . ", " . self::sqlStr(self::cut($reference, 64)) . ", "
             . number_format((float)$before, 2, '.', '') . ", " . number_format((float)$after, 2, '.', '') . ", "
             . self::sqlStr($detail) . ", " . ($idemKey !== '' ? self::sqlStr($idemKey) : 'NULL') . ", NOW())");
     }
 
     private static function idemSeen($idemKey)
     {
+        $idemKey = self::cut($idemKey, 64);
         if ($idemKey === '') {
             return false;
         }
@@ -287,15 +448,15 @@ class ZenxOrderPaymentsManager
         self::ensureSchema();
         $ordersId = (int)$ordersId;
         $isRefund = ($kind === 'refund');
-        $tender = (string)($in['tender'] ?? '');
-        $amount = round((float)str_replace([',', '$'], '', (string)($in['amount'] ?? '')), 2);
-        $name = substr(trim((string)($in['name'] ?? '')), 0, 40);
-        $reference = substr(trim((string)($in['reference'] ?? '')), 0, 32);
-        $brand = substr(trim((string)($in['card_brand'] ?? '')), 0, 20);
-        $last4 = preg_replace('/\D/', '', (string)($in['card_last4'] ?? ''));
-        $idem = substr(trim((string)($in['idempotency_key'] ?? '')), 0, 64);
+        $tender = self::str($in['tender'] ?? '');
+        [$amountOk, $amount, $amountMsg] = self::parseAmount($in['amount'] ?? '', $isRefund ? 'Refund amount' : 'Amount');
+        $name = self::cut(trim(self::str($in['name'] ?? '')), 40);
+        $reference = self::cut(trim(self::str($in['reference'] ?? '')), 32);
+        $brand = self::cut(trim(self::str($in['card_brand'] ?? '')), 20);
+        $last4 = preg_replace('/\D/', '', self::str($in['card_last4'] ?? ''));
+        $idem = self::cut(trim(self::str($in['idempotency_key'] ?? '')), 64);
         $confirmOverpay = !empty($in['confirm_overpay']);
-        $statusChoice = (string)($in['status_choice'] ?? 'none');
+        $statusChoice = self::str($in['status_choice'] ?? 'none');
         $sendReceipt = !empty($in['send_receipt']);
 
         if (!self::canRecord()) {
@@ -308,8 +469,8 @@ class ZenxOrderPaymentsManager
         if (($isRefund || $tenders[$tender]) && !self::canRestricted()) {
             return ['ok' => false, 'message' => 'Refunds and adjustments need a restricted-permission admin profile.', 'balance' => null];
         }
-        if ($amount <= 0) {
-            return ['ok' => false, 'message' => 'Amount must be more than $0.00.', 'balance' => null];
+        if (!$amountOk) {
+            return ['ok' => false, 'message' => $amountMsg, 'balance' => null];
         }
         if ($last4 !== '' && strlen($last4) !== 4) {
             return ['ok' => false, 'message' => 'Card last-4 must be exactly 4 digits (never enter a full card number).', 'balance' => null];
@@ -337,17 +498,17 @@ class ZenxOrderPaymentsManager
         $ledgerNumber = $reference;
         if ($last4 !== '') {
             $ledgerNumber = trim(($brand !== '' ? $brand . ' ' : '') . 'XXXX' . $last4 . ($reference !== '' ? ' ' . $reference : ''));
-            $ledgerNumber = substr($ledgerNumber, 0, 32);
+            $ledgerNumber = self::cut($ledgerNumber, 32);
         }
         $p = self::pfx();
         if ($isRefund) {
             self::q("INSERT INTO {$p}zenx_order_refunds (payment_id, orders_id, refund_number, refund_name, refund_amount, refund_type, date_posted, last_modified)
                      VALUES (0, $ordersId, " . self::sqlStr($ledgerNumber) . ", " . self::sqlStr($name) . ", "
-                     . number_format($amount, 2, '.', '') . ", " . self::sqlStr(substr($tender, 0, 20)) . ", NOW(), NOW())");
+                     . number_format($amount, 2, '.', '') . ", " . self::sqlStr(self::cut($tender, 20)) . ", NOW(), NOW())");
         } else {
             self::q("INSERT INTO {$p}zenx_order_payments (orders_id, payment_number, payment_name, payment_amount, payment_type, date_posted, last_modified, purchase_order_id)
                      VALUES ($ordersId, " . self::sqlStr($ledgerNumber) . ", " . self::sqlStr($name) . ", "
-                     . number_format($amount, 2, '.', '') . ", " . self::sqlStr(substr($tender, 0, 20)) . ", NOW(), NOW(), 0)");
+                     . number_format($amount, 2, '.', '') . ", " . self::sqlStr(self::cut($tender, 20)) . ", NOW(), NOW(), 0)");
         }
         $balanceAfter = self::recalculate($ordersId);
 
@@ -396,6 +557,7 @@ class ZenxOrderPaymentsManager
     /** Delete a payment/refund row (restricted, audited). */
     public static function deleteRow($kind, $ordersId, $rowId, $idem)
     {
+        $idem = self::cut($idem, 64);
         self::ensureSchema();
         $ordersId = (int)$ordersId;
         $rowId = (int)$rowId;
@@ -520,8 +682,8 @@ class ZenxOrderPaymentsManager
         $totalsText = '';
         $tr = self::q("SELECT title, text, value, class FROM " . TABLE_ORDERS_TOTAL . " WHERE orders_id = $ordersId ORDER BY sort_order, orders_total_id");
         while (!$tr->EOF) {
-            $title = trim(strip_tags((string)$tr->fields['title']));
-            $text = trim(strip_tags((string)$tr->fields['text']));
+            $title = trim(html_entity_decode(strip_tags((string)$tr->fields['title']), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            $text = trim(html_entity_decode(strip_tags((string)$tr->fields['text']), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
             if ($text === '') $text = self::money($tr->fields['value']);
             $isTotal = ($tr->fields['class'] === 'ot_total');
             $style = 'padding:5px 6px;text-align:right' . ($isTotal ? ';border-top:2px solid #1769c2;font-size:16px' : '');
@@ -585,7 +747,7 @@ class ZenxOrderPaymentsManager
             . '<h2 style="font-size:16px;color:#000066;margin:14px 0 6px">Payments</h2>'
             . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px">' . $payHtml . '</table>'
             . (!empty($o['payment_method']) ? '<p style="margin:0 0 6px"><strong>Payment method:</strong> ' . self::e($o['payment_method']) . '</p>' : '')
-            . (!empty($o['shipping_method']) ? '<p style="margin:0 0 14px"><strong>Shipping / pickup:</strong> ' . self::e(strip_tags($o['shipping_method'])) . '</p>' : '')
+            . (!empty($o['shipping_method']) ? '<p style="margin:0 0 14px"><strong>Shipping / pickup:</strong> ' . self::e(html_entity_decode(strip_tags((string)$o['shipping_method']), ENT_QUOTES | ENT_HTML5, 'UTF-8')) . '</p>' : '')
             . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 14px"><tr>'
             . '<td style="vertical-align:top;padding-right:14px;width:50%"><strong>Billed to</strong><br>' . self::receiptAddress($o, 'billing_') . '</td>'
             . '<td style="vertical-align:top;width:50%"><strong>Deliver to</strong><br>' . self::receiptAddress($o, 'delivery_') . '</td>'
@@ -648,6 +810,8 @@ Payment method: " . $o['payment_method'] . "
      */
     public static function sendSalesReceipt($ordersId, $toOverride = '', $paymentNote = '', $idemKey = '')
     {
+        $idemKey = self::cut($idemKey, 64);
+        $paymentNote = self::str($paymentNote);
         $ordersId = (int)$ordersId;
         if ($idemKey !== '' && self::idemSeen($idemKey)) {
             return ['ok' => true, 'message' => 'Sales receipt already sent (duplicate submit ignored).'];
@@ -656,7 +820,7 @@ Payment method: " . $o['payment_method'] . "
         if ($receipt === null) {
             return ['ok' => false, 'message' => 'Order not found.'];
         }
-        $to = trim((string)$toOverride);
+        $to = trim(self::str($toOverride));
         if ($to === '') {
             $to = trim((string)$receipt['order']['customers_email_address']);
         }
@@ -667,10 +831,13 @@ Payment method: " . $o['payment_method'] . "
         $from = defined('EMAIL_FROM') ? EMAIL_FROM : $to;
         $htmlMsg = ['RECEIPT_BODY' => $receipt['html'], 'EMAIL_TO_ADDRESS' => $to];
         try {
-            zen_mail((string)$receipt['order']['customers_name'], $to, $receipt['subject'],
+            $sent = zen_mail((string)$receipt['order']['customers_name'], $to, $receipt['subject'],
                 $receipt['text'], $store, $from, $htmlMsg, 'sales_receipt');
         } catch (Throwable $e) {
             return ['ok' => false, 'message' => 'Sales receipt email could not be sent.'];
+        }
+        if ($sent === false) {
+            return ['ok' => false, 'message' => 'Sales receipt email could not be sent (email sending may be disabled).'];
         }
         $s = $receipt['summary'];
         self::audit($ordersId, 'send_sales_receipt', '', $s['applied'], '', $s['balance'], $s['balance'],
@@ -704,9 +871,16 @@ Payment method: " . $o['payment_method'] . "
     /** Convert UTF-8 to WinAnsi so core PDF fonts can render it. */
     private static function pdfText($s)
     {
-        $s = str_replace(["\r\n", "\r", "\u{2014}", "\u{2013}", "\u{2019}", "\u{2018}", "\u{201C}", "\u{201D}", "\u{2022}", "\u{00A0}"],
-            ["\n", "\n", '-', '-', "'", "'", '"', '"', '-', ' '], (string)$s);
-        if (function_exists('iconv')) {
+        // orders_total text stores the discount minus as an HTML entity
+        // (&#8209;); decode entities first so they never print literally.
+        $s = html_entity_decode((string)$s, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $s = str_replace(["\r\n", "\r", "\u{2014}", "\u{2013}", "\u{2011}", "\u{2212}", "\u{2019}", "\u{2018}", "\u{201C}", "\u{201D}", "\u{2022}", "\u{00A0}"],
+            ["\n", "\n", '-', '-', '-', '-', "'", "'", '"', '"', '-', ' '], $s);
+        // Convert exactly once: text already converted to Windows-1252
+        // (by pdfWrap/pdfWidth on its way here) is no longer valid
+        // UTF-8, and converting it again drops accented letters
+        // (Facade with a cedilla printed without it).
+        if (function_exists('iconv') && (!function_exists('mb_check_encoding') || mb_check_encoding($s, 'UTF-8'))) {
             $converted = @iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s);
             if ($converted !== false) $s = $converted;
         }
@@ -733,6 +907,13 @@ Payment method: " . $o['payment_method'] . "
             $line = '';
             foreach ($words as $word) {
                 if ($word === '') continue;
+                // Break a single word wider than the column (long URLs/models)
+                while (self::pdfWidth($word, $size, $bold) > $maxWidth && strlen($word) > 1) {
+                    $cut = max(1, (int)floor(strlen($word) * $maxWidth / self::pdfWidth($word, $size, $bold)));
+                    if ($line !== '') { $lines[] = $line; $line = ''; }
+                    $lines[] = substr($word, 0, $cut);
+                    $word = substr($word, $cut);
+                }
                 $try = $line === '' ? $word : $line . ' ' . $word;
                 if (self::pdfWidth($try, $size, $bold) > $maxWidth && $line !== '') {
                     $lines[] = $line;
@@ -744,6 +925,47 @@ Payment method: " . $o['payment_method'] . "
             $lines[] = $line;
         }
         return $lines === [] ? [''] : $lines;
+    }
+
+    /**
+     * Store header/logo image as embeddable JPEG bytes for the invoice.
+     * Uses the email header image (logo + store name/address on most
+     * stores); converts PNG/GIF via GD when needed. Null = text header.
+     * Returns ['bytes'=>, 'width'=>, 'height'=>] or null.
+     */
+    private static function pdfLogo()
+    {
+        if (!defined('DIR_FS_CATALOG')) return null;
+        foreach (['email/header-zenx.jpg', 'email/header.jpg', 'email/header.png'] as $candidate) {
+            $path = DIR_FS_CATALOG . $candidate;
+            if (!is_file($path) || !is_readable($path)) continue;
+            $info = @getimagesize($path);
+            if ($info === false || empty($info[0]) || empty($info[1])) continue;
+            if (($info[2] ?? 0) === IMAGETYPE_JPEG) {
+                $bytes = @file_get_contents($path);
+                if ($bytes !== false && $bytes !== '') {
+                    return ['bytes' => $bytes, 'width' => (int)$info[0], 'height' => (int)$info[1]];
+                }
+                continue;
+            }
+            if (function_exists('imagecreatefromstring') && function_exists('imagejpeg')) {
+                $img = @imagecreatefromstring((string)@file_get_contents($path));
+                if ($img === false) continue;
+                $flat = imagecreatetruecolor(imagesx($img), imagesy($img));
+                $white = imagecolorallocate($flat, 255, 255, 255);
+                imagefill($flat, 0, 0, $white);
+                imagecopy($flat, $img, 0, 0, 0, 0, imagesx($img), imagesy($img));
+                ob_start();
+                imagejpeg($flat, null, 90);
+                $bytes = ob_get_clean();
+                imagedestroy($img);
+                imagedestroy($flat);
+                if ($bytes !== false && $bytes !== '') {
+                    return ['bytes' => $bytes, 'width' => (int)$info[0], 'height' => (int)$info[1]];
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -816,14 +1038,25 @@ Payment method: " . $o['payment_method'] . "
             if ($y - $needed < 56) $newPage();
         };
 
+        $logo = self::pdfLogo();
         $newPage();
-        // Header: store left, INVOICE right
-        $text($left, $y, $store, 16, true);
+        // Header: store logo left (text fallback), INVOICE right
         $textRight($right, $y, 'INVOICE', 22, true);
-        $y -= 16;
-        foreach (self::pdfWrap($storeAddress, 9.5, 300) as $addrLine) {
-            if ($addrLine !== '') $text($left, $y, $addrLine, 9.5, false, 0.3);
-            $y -= 12;
+        if ($logo !== null) {
+            $logoW = 330.0;
+            $logoH = $logoW * $logo['height'] / max(1, $logo['width']);
+            if ($logoH > 66.0) { $logoH = 66.0; $logoW = $logoH * $logo['width'] / max(1, $logo['height']); }
+            $logoTop = $y + 8;
+            $content .= sprintf("q %.1F 0 0 %.1F %.1F %.1F cm /Im1 Do Q\n",
+                $logoW, $logoH, $left, $logoTop - $logoH);
+            $y = $logoTop - $logoH - 4;
+        } else {
+            $text($left, $y, $store, 16, true);
+            $y -= 16;
+            foreach (self::pdfWrap($storeAddress, 9.5, 300) as $addrLine) {
+                if ($addrLine !== '') $text($left, $y, $addrLine, 9.5, false, 0.3);
+                $y -= 12;
+            }
         }
         $textRight($right, 728, 'Order #' . $ordersId, 11, true);
         if ($datePurchased !== '') $textRight($right, 714, $datePurchased, 10, false, 0.3);
@@ -925,12 +1158,20 @@ Payment method: " . $o['payment_method'] . "
         }
         $totalsRows[] = ['Amount paid', self::money($summary['applied']), false];
         $totalsRows[] = ['Balance due', self::money(max(0, $balance)), true];
-        $ensure(count($totalsRows) * 15 + 10);
         foreach ($totalsRows as [$title, $value, $isTotal]) {
+            $size = $isTotal ? 11 : 10;
+            // Wrap long titles (freight lines) inside the page instead of
+            // running off the left edge; value stays on the first line.
+            $titleLines = self::pdfWrap($title, $size, 330, $isTotal);
+            $ensure(count($titleLines) * 13 + 6);
             if ($isTotal) $line(364, $y + 11, $right, 0.55, 0.9);
-            $textRight($priceRight, $y, $title, $isTotal ? 11 : 10, $isTotal);
-            $textRight($totalRight - 4, $y, $value, $isTotal ? 11 : 10, $isTotal);
-            $y -= 15;
+            $rowY = $y;
+            foreach ($titleLines as $titleLine) {
+                $textRight($priceRight, $rowY, $titleLine, $size, $isTotal);
+                $rowY -= 13;
+            }
+            $textRight($totalRight - 4, $y, $value, $size, $isTotal);
+            $y = $rowY - 2;
         }
         $y -= 8;
 
@@ -951,23 +1192,29 @@ Payment method: " . $o['payment_method'] . "
             $text($left, $y, 'Payments', 11, true);
             $y -= 16;
             foreach ($payRows as [$when, $label, $amount]) {
+                $labelLines = self::pdfWrap($label, 9.5, 310);
+                $ensure(count($labelLines) * 13 + 2);
                 $text($left + 4, $y, $when, 9.5, false, 0.25);
-                $text($left + 110, $y, $label, 9.5);
+                $rowY = $y;
+                foreach ($labelLines as $labelLine) {
+                    $text($left + 110, $rowY, $labelLine, 9.5);
+                    $rowY -= 13;
+                }
                 $textRight($totalRight - 4, $y, $amount, 9.5);
-                $y -= 13;
+                $y = $rowY;
             }
             $y -= 6;
         }
 
-        if (!empty($o['payment_method'])) {
-            $ensure(16);
-            $text($left, $y, 'Payment method: ' . strip_tags((string)$o['payment_method']), 9.5, false, 0.25);
-            $y -= 14;
-        }
-        if (!empty($o['shipping_method'])) {
-            $ensure(16);
-            $text($left, $y, 'Shipping / pickup: ' . strip_tags((string)$o['shipping_method']), 9.5, false, 0.25);
-            $y -= 14;
+        foreach (['payment_method' => 'Payment method: ', 'shipping_method' => 'Shipping / pickup: '] as $field => $prefix) {
+            if (empty($o[$field])) continue;
+            $footerLines = self::pdfWrap($prefix . strip_tags((string)$o[$field]), 9.5, $right - $left);
+            $ensure(count($footerLines) * 13 + 4);
+            foreach ($footerLines as $footerLine) {
+                $text($left, $y, $footerLine, 9.5, false, 0.25);
+                $y -= 13;
+            }
+            $y -= 1;
         }
         $ensure(30);
         $y -= 6;
@@ -988,11 +1235,22 @@ Payment method: " . $o['payment_method'] . "
         $objects[2] = '<< /Type /Pages /Kids [' . implode(' ', $kids) . '] /Count ' . count($pages) . ' >>';
         $objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
         $objects[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
+        $logoObj = null;
+        if ($logo !== null) {
+            $logoObj = $nextObj;
+            $nextObj++;
+            $objects[$logoObj] = '<< /Type /XObject /Subtype /Image /Width ' . $logo['width']
+                . ' /Height ' . $logo['height'] . ' /ColorSpace /DeviceRGB /BitsPerComponent 8'
+                . ' /Filter /DCTDecode /Length ' . strlen($logo['bytes']) . " >>\nstream\n"
+                . $logo['bytes'] . "\nendstream";
+        }
         foreach ($pages as $i => $pageContent) {
             $pageObj = $pageObjNums[$i];
             $streamObj = $pageObj + 1;
             $objects[$pageObj] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
-                . '/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ' . $streamObj . ' 0 R >>';
+                . '/Resources << /Font << /F1 3 0 R /F2 4 0 R >>'
+                . ($logoObj !== null ? ' /XObject << /Im1 ' . $logoObj . ' 0 R >>' : '')
+                . ' >> /Contents ' . $streamObj . ' 0 R >>';
             $objects[$streamObj] = '<< /Length ' . strlen($pageContent) . " >>\nstream\n" . $pageContent . 'endstream';
         }
         ksort($objects);
@@ -1042,6 +1300,7 @@ Payment method: " . $o['payment_method'] . "
      */
     public static function sendInvoicePdf($ordersId, $toOverride = '', $idemKey = '')
     {
+        $idemKey = self::cut($idemKey, 64);
         $ordersId = (int)$ordersId;
         if ($idemKey !== '' && self::idemSeen($idemKey)) {
             return ['ok' => true, 'message' => 'Invoice PDF already sent (duplicate submit ignored).'];
@@ -1051,7 +1310,7 @@ Payment method: " . $o['payment_method'] . "
             return ['ok' => false, 'message' => 'Order not found.'];
         }
         $o = $invoice['order'];
-        $to = trim((string)$toOverride);
+        $to = trim(self::str($toOverride));
         if ($to === '') {
             $to = trim((string)$o['customers_email_address']);
         }
@@ -1156,8 +1415,8 @@ Payment method: " . $o['payment_method'] . "
         // Preserve the orders-list filters that rode in on the edit URL.
         $keep = [];
         foreach (['statusFilterSelect', 'search', 'search_orders_products', 'cID', 'page'] as $k) {
-            if (isset($_GET[$k]) && $_GET[$k] !== '') {
-                $keep[$k] = $_GET[$k];
+            if (isset($_GET[$k]) && is_scalar($_GET[$k]) && $_GET[$k] !== '') {
+                $keep[$k] = (string)$_GET[$k];
             }
         }
         $listParams = http_build_query($keep);
@@ -1421,26 +1680,45 @@ Payment method: " . $o['payment_method'] . "
         $table = $p . 'authorizenet_accept';
         $exists = !self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $table) . "'")->EOF;
         if ($exists) {
-            $charge = null;
-            $refunded = 0.0;
-            $voided = false;
+            $capture = null;
+            $captureHeld = null;
+            $authOnly = null;
+            $authHeld = null;
+            $txns = [];
             $r = self::q("SELECT * FROM {$table} WHERE orders_id = $ordersId ORDER BY id");
             while (!$r->EOF) {
-                $t = $r->fields;
+                $txns[] = $r->fields;
+                $r->MoveNext();
+            }
+            foreach ($txns as $t) {
                 $code = (int)$t['response_code'];
-                if (($t['transaction_type'] === 'authCaptureTransaction' || $t['transaction_type'] === 'authOnlyTransaction')
-                    && ($code === 1 || $code === 4)) {
-                    $charge = $t;
-                    $refunded = 0.0;
-                    $voided = false;
-                } elseif ($charge !== null && (string)$t['ref_trans_id'] === (string)$charge['trans_id'] && $code === 1) {
-                    if ($t['transaction_type'] === 'refundTransaction') {
-                        $refunded += (float)$t['amount'];
-                    } elseif ($t['transaction_type'] === 'voidTransaction') {
-                        $voided = true;
+                if ($code !== 1 && $code !== 4) {
+                    continue;
+                }
+                if ($t['transaction_type'] === 'authCaptureTransaction') {
+                    if ($code === 1) { $capture = $t; } else { $captureHeld = $t; }
+                } elseif ($t['transaction_type'] === 'authOnlyTransaction') {
+                    if ($code === 1) { $authOnly = $t; } else { $authHeld = $t; }
+                }
+            }
+            // A capture is the money that moved; an auth-only row beside
+            // it must not become the refund target or reset the refunded
+            // total. Auth-only is used only when there is no capture
+            // (the void case).
+            $charge = $capture !== null ? $capture : ($captureHeld !== null ? $captureHeld : ($authOnly !== null ? $authOnly : $authHeld));
+            $refunded = 0.0;
+            $voided = false;
+            if ($charge !== null) {
+                foreach ($txns as $t) {
+                    if ((int)$t['response_code'] === 1
+                        && (string)$t['ref_trans_id'] === (string)$charge['trans_id']) {
+                        if ($t['transaction_type'] === 'refundTransaction') {
+                            $refunded += (float)$t['amount'];
+                        } elseif ($t['transaction_type'] === 'voidTransaction') {
+                            $voided = true;
+                        }
                     }
                 }
-                $r->MoveNext();
             }
             if ($charge !== null) {
                 return [
@@ -1558,14 +1836,14 @@ Payment method: " . $o['payment_method'] . "
         if ($o->EOF) {
             return [false, ' Customer email not sent (order not found).'];
         }
-        $to = trim((string)$toOverride) !== '' ? trim((string)$toOverride)
+        $to = trim(self::str($toOverride)) !== '' ? trim(self::str($toOverride))
             : trim((string)$o->fields['customers_email_address']);
         if (!filter_var($to, FILTER_VALIDATE_EMAIL) || !function_exists('zen_mail')) {
             return [false, ' Customer email not sent (no valid email on file).'];
         }
         $store = defined('STORE_NAME') ? STORE_NAME : 'Store';
         $phone = self::storePhone();
-        $from = trim((string)$fromOverride) !== '' ? trim((string)$fromOverride) : (defined('EMAIL_FROM') ? EMAIL_FROM : $to);
+        $from = trim(self::str($fromOverride)) !== '' ? trim(self::str($fromOverride)) : (defined('EMAIL_FROM') ? EMAIL_FROM : $to);
         $amt = self::money($amount);
         $title = $isVoid ? 'Payment Voided' : 'Refund Issued';
         $partialNote = '';
@@ -1599,10 +1877,13 @@ Payment method: " . $o['payment_method'] . "
             . $store . "\n";
         $subject = ($isVoid ? 'Void' : 'Refund') . ' - Order #' . $ordersId . ' - ' . $store;
         try {
-            zen_mail((string)$o->fields['customers_name'], $to, $subject, $text, $store, $from,
+            $sent = zen_mail((string)$o->fields['customers_name'], $to, $subject, $text, $store, $from,
                 ['RECEIPT_BODY' => $html, 'EMAIL_TO_ADDRESS' => $to], 'sales_receipt');
         } catch (Throwable $e) {
             return [false, ' Customer email could not be sent.'];
+        }
+        if ($sent === false) {
+            return [false, ' Customer email could not be sent (email sending may be disabled).'];
         }
         return [true, ' Customer emailed at ' . $to . '.'];
     }
@@ -1618,7 +1899,8 @@ Payment method: " . $o['payment_method'] . "
     {
         $p = self::pfx();
         $table = $p . 'zenx_checks_register_entries';
-        if (self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $table) . "'")->EOF) {
+        if (self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $table) . "'")->EOF
+            || self::q("SHOW TABLES LIKE '" . str_replace('_', '\\_', $p . 'zenx_checks_bank_accounts') . "'")->EOF) {
             return ' Zen Books not installed, no books entry.';
         }
         $sourceRef = ($gateway === 'PayPal' ? 'paypal-refund-' : 'authnet-refund-') . $newTransId;
@@ -1636,7 +1918,7 @@ Payment method: " . $o['payment_method'] . "
         $memo = $gateway . ' refund order #' . (int)$ordersId . ' trans ' . $newTransId . ' (orig ' . $origTransId . ')';
         self::q("INSERT INTO {$table} (account_id, entry_date, type, payee_or_source, memo, amount_cents, source_ref, status, created_by_admin_id, date_added)
                  VALUES (" . (int)$acct->fields['account_id'] . ", CURDATE(), 'withdrawal', "
-                 . self::sqlStr(substr((string)$customerName, 0, 200)) . ", " . self::sqlStr(substr($memo, 0, 255)) . ", "
+                 . self::sqlStr(self::cut($customerName, 200)) . ", " . self::sqlStr(self::cut($memo, 255)) . ", "
                  . (-(int)round($amount * 100)) . ", " . self::sqlStr($sourceRef) . ", 'uncleared', "
                  . (int)($_SESSION['admin_id'] ?? 0) . ", NOW())");
         return ' Zen Books withdrawal entered (Operating, uncleared).';
@@ -1649,6 +1931,7 @@ Payment method: " . $o['payment_method'] . "
      */
     public static function gatewayRefundVoid($kind, $ordersId, $amount, $idem, $notifyCustomer = true)
     {
+        $idem = self::cut($idem, 64);
         self::ensureSchema();
         $ordersId = (int)$ordersId;
         $isVoid = ($kind === 'void');
@@ -1677,12 +1960,12 @@ Payment method: " . $o['payment_method'] . "
                 return ['ok' => false, 'message' => 'Nothing left to void (already fully refunded).', 'balance' => $before['balance']];
             }
         } else {
-            $amount = round((float)str_replace([',', '$'], '', (string)$amount), 2);
-            if ($amount <= 0) {
-                return ['ok' => false, 'message' => 'Refund amount must be more than $0.00.', 'balance' => $before['balance']];
+            [$amountOk, $amount, $amountMsg] = self::parseAmount($amount, 'Refund amount');
+            if (!$amountOk) {
+                return ['ok' => false, 'message' => $amountMsg, 'balance' => $before['balance']];
             }
             if ($amount > $remaining + 0.004) {
-                return ['ok' => false, 'message' => 'Refund is more than the refundable amount ($' . number_format($remaining, 2)
+                return ['ok' => false, 'message' => 'Refund amount is more than the refundable amount ($' . number_format($remaining, 2)
                     . ' of $' . number_format($charge['amount'], 2) . ' charged).', 'balance' => $before['balance']];
             }
             if (strlen($charge['last4']) !== 4) {
@@ -1719,10 +2002,10 @@ Payment method: " . $o['payment_method'] . "
 
         $newTransId = $result['trans_id'] !== '' ? $result['trans_id'] : $charge['trans_id'];
         $p = self::pfx();
-        $ledgerNumber = substr('AuthNet ' . $newTransId, 0, 32);
+        $ledgerNumber = self::cut('AuthNet ' . $newTransId, 32);
         self::q("INSERT INTO {$p}zenx_order_refunds (payment_id, orders_id, refund_number, refund_name, refund_amount, refund_type, date_posted, last_modified)
                  VALUES (0, $ordersId, " . self::sqlStr($ledgerNumber) . ", "
-                 . self::sqlStr(substr((string)$before['order']['customers_name'], 0, 40)) . ", "
+                 . self::sqlStr(self::cut($before['order']['customers_name'], 40)) . ", "
                  . number_format($amount, 2, '.', '') . ", 'Credit Card', NOW(), NOW())");
         $balanceAfter = self::recalculate($ordersId);
 
@@ -2004,6 +2287,7 @@ Payment method: " . $o['payment_method'] . "
      */
     public static function paypalRefund($ordersId, $amount, $idem, $notifyCustomer = true)
     {
+        $idem = self::cut($idem, 64);
         self::ensureSchema();
         $ordersId = (int)$ordersId;
         if (!self::canRestricted()) {
@@ -2022,12 +2306,12 @@ Payment method: " . $o['payment_method'] . "
             return ['ok' => false, 'message' => 'No PayPal capture ID on file for this order. Refund in PayPal, then use Record Refund here.', 'balance' => $before['balance']];
         }
         $remaining = round($capture['amount'] - $capture['refunded'], 2);
-        $amount = round((float)str_replace([',', '$'], '', (string)$amount), 2);
-        if ($amount <= 0) {
-            return ['ok' => false, 'message' => 'Refund amount must be more than $0.00.', 'balance' => $before['balance']];
+        [$amountOk, $amount, $amountMsg] = self::parseAmount($amount, 'Refund amount');
+        if (!$amountOk) {
+            return ['ok' => false, 'message' => $amountMsg, 'balance' => $before['balance']];
         }
         if ($amount > $remaining + 0.004) {
-            return ['ok' => false, 'message' => 'Refund is more than the refundable PayPal amount ($'
+            return ['ok' => false, 'message' => 'Refund amount is more than the refundable PayPal amount ($'
                 . number_format($remaining, 2) . ' of $' . number_format($capture['amount'], 2) . ' captured).',
                 'balance' => $before['balance']];
         }
@@ -2082,10 +2366,10 @@ Payment method: " . $o['payment_method'] . "
         }
 
         $p = self::pfx();
-        $ledgerNumber = substr('PayPal ' . $refundId, 0, 32);
+        $ledgerNumber = self::cut('PayPal ' . $refundId, 32);
         self::q("INSERT INTO {$p}zenx_order_refunds (payment_id, orders_id, refund_number, refund_name, refund_amount, refund_type, date_posted, last_modified)
                  VALUES (0, $ordersId, " . self::sqlStr($ledgerNumber) . ", "
-                 . self::sqlStr(substr((string)$before['order']['customers_name'], 0, 40)) . ", "
+                 . self::sqlStr(self::cut($before['order']['customers_name'], 40)) . ", "
                  . number_format($amount, 2, '.', '') . ", 'PayPal', NOW(), NOW())");
         $balanceAfter = self::recalculate($ordersId);
 
@@ -2214,19 +2498,20 @@ Payment method: " . $o['payment_method'] . "
         if (empty($_POST['zenx_op_action'])) {
             return null;
         }
-        if (!isset($_POST['securityToken']) || !hash_equals((string)($_SESSION['securityToken'] ?? ''), (string)$_POST['securityToken'])) {
+        if (!isset($_POST['securityToken']) || !is_scalar($_POST['securityToken'])
+            || !hash_equals(self::str($_SESSION['securityToken'] ?? ''), (string)$_POST['securityToken'])) {
             return ['ok' => false, 'message' => 'Security token mismatch — reload the order page and try again.', 'balance' => null];
         }
-        $action = (string)$_POST['zenx_op_action'];
-        $idem = (string)($_POST['zenx_op_idempotency_key'] ?? '');
+        $action = self::str($_POST['zenx_op_action']);
+        $idem = self::cut($_POST['zenx_op_idempotency_key'] ?? '', 64);
         if ($action === 'delete_payment' || $action === 'delete_refund') {
-            return self::deleteRow($action === 'delete_refund' ? 'refund' : 'payment', $ordersId, (int)($_POST['zenx_op_row_id'] ?? 0), $idem);
+            return self::deleteRow($action === 'delete_refund' ? 'refund' : 'payment', $ordersId, is_scalar($_POST['zenx_op_row_id'] ?? null) ? (int)$_POST['zenx_op_row_id'] : 0, $idem);
         }
         if ($action === 'send_sales_receipt') {
             if (!self::canRecord()) {
                 return ['ok' => false, 'message' => 'Your admin profile is not allowed to email sales receipts.', 'balance' => null];
             }
-            $result = self::sendSalesReceipt($ordersId, (string)($_POST['zenx_op_receipt_email'] ?? ''), '', $idem);
+            $result = self::sendSalesReceipt($ordersId, self::str($_POST['zenx_op_receipt_email'] ?? ''), '', $idem);
             $result['balance'] = null;
             return $result;
         }
@@ -2234,7 +2519,7 @@ Payment method: " . $o['payment_method'] . "
             if (!self::canRecord()) {
                 return ['ok' => false, 'message' => 'Your admin profile is not allowed to email invoices.', 'balance' => null];
             }
-            $result = self::sendInvoicePdf($ordersId, (string)($_POST['zenx_op_invoice_email'] ?? ''), $idem);
+            $result = self::sendInvoicePdf($ordersId, self::str($_POST['zenx_op_invoice_email'] ?? ''), $idem);
             $result['balance'] = null;
             return $result;
         }

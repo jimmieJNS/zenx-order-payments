@@ -8,27 +8,49 @@ ZenxOrderPaymentsManager::ensureSchema();
 function jop_e($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (!isset($_POST['securityToken']) || !hash_equals((string)($_SESSION['securityToken'] ?? ''), (string)$_POST['securityToken'])) {
+    if (!isset($_POST['securityToken']) || !is_scalar($_POST['securityToken'])
+        || !hash_equals(is_scalar($_SESSION['securityToken'] ?? null) ? (string)$_SESSION['securityToken'] : '', (string)$_POST['securityToken'])) {
         $messageStack->add_session('Security token mismatch. Please try again.', 'error');
         zen_redirect(zen_href_link(FILENAME_ZENX_ORDER_PAYMENTS, 'tab=settings'));
     }
-    if (($_POST['action'] ?? '') === 'save_settings') {
-        $profiles = function ($v) {
+    if (is_scalar($_POST['action'] ?? null) && (string)$_POST['action'] === 'save_settings') {
+        // Every field must be a plain value of the right shape; an
+        // array or unreadable value refuses the whole save with the
+        // field named, instead of logging a warning or quietly
+        // saving a different setting.
+        $profiles = function ($v, $label) {
+            if (!is_scalar($v) || !preg_match('/^\s*\d+(\s*,\s*\d+)*\s*$/', (string)$v)) {
+                return [false, $label . ' could not be read - type admin profile IDs separated by commas, like 1 or 1,2. Nothing was saved.'];
+            }
             $ids = array_filter(array_map('intval', explode(',', (string)$v)));
-            return $ids ? implode(',', $ids) : '1';
+            return [true, $ids ? implode(',', $ids) : '1'];
         };
-        ZenxOrderPaymentsManager::setSetting('record_profiles', $profiles($_POST['record_profiles'] ?? '1'));
-        ZenxOrderPaymentsManager::setSetting('restricted_profiles', $profiles($_POST['restricted_profiles'] ?? '1'));
-        ZenxOrderPaymentsManager::setSetting('receipt_default', !empty($_POST['receipt_default']) ? '1' : '0');
-        ZenxOrderPaymentsManager::setSetting('status_processing_id', (string)max(0, (int)($_POST['status_processing_id'] ?? 2)));
-        ZenxOrderPaymentsManager::setSetting('status_completed_id', (string)max(0, (int)($_POST['status_completed_id'] ?? 5)));
+        $statusId = function ($v, $label) {
+            if (!is_scalar($v) || !preg_match('/^\s*\d{1,6}\s*$/', (string)$v)) {
+                return [false, $label . ' could not be read - type the numeric order status ID, like 2. Nothing was saved.'];
+            }
+            return [true, (string)(int)trim((string)$v)];
+        };
+        [$ok1, $recordProfiles] = $profiles($_POST['record_profiles'] ?? null, 'Admin profile IDs allowed to record payments');
+        [$ok2, $restrictedProfiles] = $profiles($_POST['restricted_profiles'] ?? null, 'Admin profile IDs allowed refunds / adjustments / deleting rows');
+        [$ok3, $statusProcessing] = $statusId($_POST['status_processing_id'] ?? null, 'Order status offered while a balance remains (status ID)');
+        [$ok4, $statusCompleted] = $statusId($_POST['status_completed_id'] ?? null, 'Status offered when balance reaches $0 (status ID)');
+        if (!$ok1 || !$ok2 || !$ok3 || !$ok4) {
+            $messageStack->add_session(!$ok1 ? $recordProfiles : (!$ok2 ? $restrictedProfiles : (!$ok3 ? $statusProcessing : $statusCompleted)), 'error');
+            zen_redirect(zen_href_link(FILENAME_ZENX_ORDER_PAYMENTS, 'tab=settings'));
+        }
+        ZenxOrderPaymentsManager::setSetting('record_profiles', $recordProfiles);
+        ZenxOrderPaymentsManager::setSetting('restricted_profiles', $restrictedProfiles);
+        ZenxOrderPaymentsManager::setSetting('receipt_default', !empty($_POST['receipt_default']) && is_scalar($_POST['receipt_default']) ? '1' : '0');
+        ZenxOrderPaymentsManager::setSetting('status_processing_id', $statusProcessing);
+        ZenxOrderPaymentsManager::setSetting('status_completed_id', $statusCompleted);
         $messageStack->add_session('Order Payments settings saved.', 'success');
         zen_redirect(zen_href_link(FILENAME_ZENX_ORDER_PAYMENTS, 'tab=settings'));
     }
 }
-$jopTokenField = zen_draw_hidden_field('securityToken', $_SESSION['securityToken'] ?? '');
+$jopTokenField = zen_draw_hidden_field('securityToken', is_scalar($_SESSION['securityToken'] ?? null) ? (string)$_SESSION['securityToken'] : '');
 
-$jopTab = (string)($_GET['tab'] ?? 'overview');
+$jopTab = is_scalar($_GET['tab'] ?? null) ? (string)$_GET['tab'] : 'overview';
 if (!in_array($jopTab, ['overview', 'settings', 'audit'], true)) $jopTab = 'overview';
 $jopTabs = ['overview' => 'Overview', 'settings' => 'Settings', 'audit' => 'Audit Log'];
 
@@ -102,7 +124,7 @@ body.zenx-admin-skin.zenx-dark .zenx-op-admin .zop-savebar.zop-dirty-on .zop-dir
 <body>
 <?php require DIR_WS_INCLUDES . 'header.php'; ?>
 <div class="container-fluid zenx-op-admin">
-  <h1 class="h3">zenX Order Payments <small class="text-muted">v1.0.9</small></h1>
+  <h1 class="h3">zenX Order Payments <small class="text-muted">v1.0.13</small></h1>
   <p class="text-muted">Record later customer payments and refunds on <strong>Customers &rarr; Orders &rarr; Edit</strong>,
      in the <strong>Order Payments</strong> panel under the order totals.</p>
 

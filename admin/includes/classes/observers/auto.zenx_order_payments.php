@@ -14,6 +14,13 @@ class zcObserverZenxOrderPayments extends base
 {
     public function __construct()
     {
+        // Menu label in admin languages with no translation for this
+        // plugin (Zen Cart 2.0.x does not fall back to the English
+        // extra_definitions file); a store translation still wins
+        // because it defines the constant first.
+        if (!defined('BOX_TOOLS_ZENX_ORDER_PAYMENTS')) {
+            define('BOX_TOOLS_ZENX_ORDER_PAYMENTS', 'zenX Order Payments');
+        }
         $this->attach($this, [
             'NOTIFY_ADMIN_ORDER_PREDISPLAY_HOOK',
             'NOTIFY_ADMIN_ORDERS_CONTENT_UNDER_PRODUCTS',
@@ -40,7 +47,7 @@ class zcObserverZenxOrderPayments extends base
         if (!$this->manager()) {
             return;
         }
-        if (!empty($_GET['zenx_invoice_pdf'])) {
+        if (!empty($_GET['zenx_invoice_pdf']) && is_scalar($_GET['zenx_invoice_pdf'])) {
             ZenxOrderPaymentsManager::streamInvoicePdf((int)$oID);
             return;
         }

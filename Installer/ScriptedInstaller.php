@@ -110,7 +110,7 @@ class ScriptedInstaller extends ScriptedInstallBase
         global $db;
         zen_deregister_admin_pages(['toolsZenxOrderPayments']);
         zen_register_admin_page('toolsZenxOrderPayments', 'BOX_TOOLS_ZENX_ORDER_PAYMENTS',
-            'FILENAME_ZENX_ORDER_PAYMENTS', '', 'customers', 'Y', 32);
+            'FILENAME_ZENX_ORDER_PAYMENTS', '', 'tools', 'Y', 32);
         $profilesTable = defined('TABLE_ADMIN_PAGES_TO_PROFILES')
             ? TABLE_ADMIN_PAGES_TO_PROFILES
             : (defined('DB_PREFIX') ? (string)DB_PREFIX : '') . 'admin_pages_to_profiles';
@@ -128,7 +128,7 @@ class ScriptedInstaller extends ScriptedInstallBase
         ZenxOrderPaymentsManager::ensureSchema();
         zen_deregister_admin_pages(['toolsZenxOrderPayments']);
         zen_register_admin_page('toolsZenxOrderPayments', 'BOX_TOOLS_ZENX_ORDER_PAYMENTS',
-            'FILENAME_ZENX_ORDER_PAYMENTS', '', 'customers', 'Y', 32);
+            'FILENAME_ZENX_ORDER_PAYMENTS', '', 'tools', 'Y', 32);
         $db->Execute("INSERT IGNORE INTO " . TABLE_ADMIN_PAGES_TO_PROFILES .
             " (profile_id, page_key) VALUES (1, 'toolsZenxOrderPayments')");
         parent::executeInstall();
@@ -139,6 +139,9 @@ class ScriptedInstaller extends ScriptedInstallBase
         $this->migrateRenamedPlugin();
         $this->registerRenamedAdminPage();
         $this->zenxRenameLegacyTables();
+        if (!defined('IS_ADMIN_FLAG')) define('IS_ADMIN_FLAG', true);
+        require_once dirname(__DIR__) . '/admin/includes/classes/ZenxOrderPaymentsManager.php';
+        ZenxOrderPaymentsManager::ensureSchema();
         parent::executeUpgrade($oldVersion);
     }
 

@@ -25,11 +25,15 @@ panel under the order totals:
 
 ## Record-only — it does not charge cards
 
-Entering "Credit Card" or "PayPal" records money **already taken**
-elsewhere (card terminal, cash drawer, Zelle, check, PayPal account).
-No gateway is contacted. Never enter a full card number, expiry or
-CVV — brand + last 4 only. Charging a new card through a gateway is
-a separate feature and is not part of this plugin.
+Entering "Credit Card" or "PayPal" in **Record Payment / Record
+Refund** records money **already taken** elsewhere (card terminal,
+cash drawer, Zelle, check, PayPal account) — those two forms contact
+no gateway. The separate **Authorize.Net Refund / Void** and **PayPal
+Refund** sections (shown only when the order was paid that way) DO
+contact the gateway to send a refund/void; see below. Never enter a
+full card number, expiry or CVV — brand + last 4 only. Charging a new
+card through a gateway is a separate feature and is not part of this
+plugin.
 
 ## Compatibility
 
@@ -47,14 +51,15 @@ on `NOTIFY_ADMIN_ORDER_PREDISPLAY_HOOK`.
 
 ## Install
 
-Zen Cart v2.2.0–v2.2.2 encapsulated plugin: copy `ZenxOrderPayments`
+Zen Cart v2.0.0–v2.2.3 encapsulated plugin (PHP 8.0 or later;
+Zen Cart 2.2.x itself requires PHP 8.2+): copy `ZenxOrderPayments`
 into `zc_plugins/`, then Admin → Modules → Plugin Manager → install
 **zenX Order Payments**. Settings and the audit log live at
 Tools → zenX Order Payments. Uninstalling keeps the ledger and audit data.
 
-## Upgrading from v1.0.5 or earlier (plugin renamed in v1.0.7)
+## Upgrading from v1.0.5 or earlier (plugin renamed in v1.0.6)
 
-v1.0.7 ships under the new plugin folder `ZenxOrderPayments` (earlier releases used a different folder name). Upload `zc_plugins/ZenxOrderPayments/v1.0.7/`, then install it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Order Payments page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
+v1.0.6 and later ship under the plugin folder `ZenxOrderPayments` (earlier releases used a different folder name). Upload the new `zc_plugins/ZenxOrderPayments/vX.Y.Z/` folder, then install/upgrade it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Order Payments page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
 
 ## License
 
@@ -120,6 +125,35 @@ all, and a sticky Save Settings bar that warns about unsaved changes), and
 **Audit Log** (recent activity with a search box). Layout only — settings,
 data, orders and payment behaviour are unchanged.
 
-## Preview button (v1.0.9)
+## Preview button (v1.0.10)
 
 **Preview sales receipt email** on the order page is a pill/bubble button; click it to open or close the receipt preview. Nothing is sent by previewing.
+
+## v1.0.10 (2026-12-23)
+
+Zen Cart 2.0.0-2.2.3 compatibility: manifest widened; installer already used direct SQL only; admin order notifiers used exist in 2.0.0.
+
+## Gateway captures count as paid (v1.0.11)
+
+Approved Authorize.Net captures/refunds/voids recorded by the
+Accept.js module are auto-recorded into the payments ledger once
+(deduped by TransID or amount + card last-4) when the order panel
+or invoice summary is viewed, so Amount paid and Balance due match
+what the gateway actually took. Held-for-review and auth-only
+transactions are skipped. No Zen Books entry is made.
+
+## Invoice PDF logo and wrapping (v1.0.12)
+
+The invoice PDF header embeds the store email header image (`email/header-zenx.jpg` or `email/header.jpg`) as the logo, falling back to store-name text when no image exists. Long totals titles such as freight lines wrap inside the page, HTML entities in totals text (for example the discount minus) are decoded, and payment/shipping footer lines wrap.
+
+
+## Amounts that cannot be read are refused (v1.0.13)
+
+Type amounts like `12.50` (thousands commas are fine: `1,250.00`;
+a leading `$` is fine). An amount whose shape is unclear —
+`1.234,50`, `12,50`, `12.5O`, `12 50`, `1e3`, `10.999`, a negative
+amount, or a blank — is refused with a message naming the Amount
+field and nothing is recorded, in Record Payment, Record Refund and
+the gateway refund forms alike. It is never saved as a different
+amount. Accented letters (Façade, Côté) print correctly on the
+invoice PDF and sales receipt.

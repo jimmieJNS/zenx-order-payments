@@ -24,9 +24,12 @@ Settings and the audit log: **Tools → zenX Order Payments**.
    customer** if you want one sent.
 6. Click **Record Payment**. The balance due updates immediately.
 
-This is **record-only**: it records money already received. It does
-**not** charge a card or contact PayPal. Take the money first
-(terminal, cash, Zelle, check…), then record it here.
+**Record Payment / Record Refund are record-only**: they record money
+already received/refunded and do **not** charge a card or contact
+PayPal. Take the money first (terminal, cash, Zelle, check…), then
+record it here. The separate Authorize.Net Refund / Void and PayPal
+Refund sections further down DO contact the gateway — that is the
+only money-moving part of this plugin.
 
 ## Overpayments
 
@@ -94,9 +97,9 @@ customer the same way they paid, then Record Refund.
 
 Gateway refunds/voids (Authorize.Net and PayPal) email the customer on approval: amount, order number, refund method, a restocking/shipping note on partial refunds, and 3-5 business days timing, under the store email header. The **Email customer** checkbox on each gateway form is on by default; uncheck it to skip the email. The order-history entry records whether the customer was notified.
 
-## Upgrading from v1.0.5 or earlier (plugin renamed in v1.0.7)
+## Upgrading from v1.0.5 or earlier (plugin renamed in v1.0.6)
 
-v1.0.7 ships under the new plugin folder `ZenxOrderPayments` (earlier releases used a different folder name). Upload `zc_plugins/ZenxOrderPayments/v1.0.7/`, then install it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Order Payments page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
+v1.0.6 and later ship under the plugin folder `ZenxOrderPayments` (earlier releases used a different folder name). Upload the new `zc_plugins/ZenxOrderPayments/vX.Y.Z/` folder, then install/upgrade it in Admin > Modules > Plugin Manager. The installer migrates the old registration automatically: the old plugin entry and admin page are removed, admin-profile access moves to the new zenX Order Payments page, and stored setting helpers are rewritten to the new names. Configuration keys, tables, settings and data are unchanged, so no setup is lost. After the new version shows as installed and enabled, delete the old plugin folder from `zc_plugins/`.
 
 
 ## Invoice PDF (v1.0.7)
@@ -125,6 +128,32 @@ all, and a sticky Save Settings bar that warns about unsaved changes), and
 **Audit Log** (recent activity with a search box). Layout only — settings,
 data, orders and payment behaviour are unchanged.
 
-## Preview button (v1.0.9)
+## Preview button (v1.0.10)
 
 **Preview sales receipt email** on the order page is a pill/bubble button; click it to open or close the receipt preview. Nothing is sent by previewing.
+
+## v1.0.10 (2026-12-23)
+
+Zen Cart 2.0.0-2.2.3 compatibility: manifest widened; installer already used direct SQL only; admin order notifiers used exist in 2.0.0.
+
+## Gateway captures count as paid (v1.0.11)
+
+No settings. Orders paid by Authorize.Net at checkout now show the
+capture in Amount paid / payment history automatically; you no
+longer need to record card payments by hand for them to count.
+
+## Invoice PDF logo and wrapping (v1.0.12)
+
+The invoice PDF header embeds the store email header image (`email/header-zenx.jpg` or `email/header.jpg`) as the logo, falling back to store-name text when no image exists. Long totals titles such as freight lines wrap inside the page, HTML entities in totals text (for example the discount minus) are decoded, and payment/shipping footer lines wrap.
+
+
+## Amounts that cannot be read are refused (v1.0.13)
+
+Type amounts like `12.50` (thousands commas are fine: `1,250.00`;
+a leading `$` is fine). An amount whose shape is unclear —
+`1.234,50`, `12,50`, `12.5O`, `12 50`, `1e3`, `10.999`, a negative
+amount, or a blank — is refused with a message naming the Amount
+field and nothing is recorded, in Record Payment, Record Refund and
+the gateway refund forms alike. It is never saved as a different
+amount. Accented letters (Façade, Côté) print correctly on the
+invoice PDF and sales receipt.
