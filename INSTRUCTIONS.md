@@ -163,6 +163,10 @@ invoice PDF and sales receipt.
 
 - Direct-access guards: opening a plugin PHP file by its web address now shows "Illegal Access" instead of a server error.
 
+## v1.0.16 (2026-12-30)
+
+Sent sales-receipt, invoice and refund/void emails start at their title/badge; the core zen_mail sales-receipt template renders the store identity/logo header once, so it is no longer duplicated (admin preview still shows the header). Logo resolution prefers the core email logo (EMAIL_LOGO_FILENAME), so receipts, invoice PDF and core mail use the same logo file.
+
 ## v1.0.15 (2026-12-30)
 
 - Branded customer documents: the invoice PDF, invoice email, sales

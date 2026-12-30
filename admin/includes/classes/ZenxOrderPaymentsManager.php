@@ -674,6 +674,11 @@ class ZenxOrderPaymentsManager
         $cache = null;
         if (!defined('DIR_FS_CATALOG')) return $cache;
         $candidates = []; // catalog-relative paths, best first
+        // Core email logo first, so receipts/invoices use the exact
+        // same logo file as the core email shell.
+        if (defined('EMAIL_LOGO_FILENAME') && trim((string)EMAIL_LOGO_FILENAME) !== '') {
+            $candidates[] = 'email/' . ltrim(trim((string)EMAIL_LOGO_FILENAME), '/');
+        }
         foreach (['ZENX_TPL_LOGO_FILE', 'HEADER_LOGO_IMAGE'] as $const) {
             if (!defined($const)) continue;
             $file = trim((string)constant($const));
@@ -686,9 +691,6 @@ class ZenxOrderPaymentsManager
                 }
                 $candidates[] = 'images/' . $file;
             }
-        }
-        if (defined('EMAIL_LOGO_FILENAME') && trim((string)EMAIL_LOGO_FILENAME) !== '') {
-            $candidates[] = 'email/' . ltrim(trim((string)EMAIL_LOGO_FILENAME), '/');
         }
         $candidates[] = 'email/header-zenx.jpg';
         $candidates[] = 'email/header.jpg';
@@ -730,7 +732,7 @@ class ZenxOrderPaymentsManager
      * Left: store name/address/phone. Right: store logo.
      * Then the document title, meta line and optional badge.
      */
-    private static function brandHeaderHtml($title, $meta = '', $badge = '')
+    private static function brandHeaderHtml($title, $meta = '', $badge = '', $withHeader = true)
     {
         $logo = self::brandLogo();
         $phone = self::storePhone();
@@ -744,10 +746,16 @@ class ZenxOrderPaymentsManager
         $right = $logo !== null
             ? '<img src="' . self::e($logo['url']) . '" alt="' . self::e(self::brandName()) . '" style="max-width:230px;max-height:72px;width:auto;height:auto">'
             : '';
-        return '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;border-bottom:3px solid #173f63;margin:0 0 14px"><tr>'
+        // Sent mail goes through zen_mail(), whose core email
+        // template already renders the store header once; email
+        // callers pass $withHeader=false. Previews keep it.
+        $headerHtml = $withHeader
+            ? '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;border-bottom:3px solid #173f63;margin:0 0 14px"><tr>'
             . '<td style="vertical-align:top;padding:0 12px 10px 0">' . $left . '</td>'
             . '<td style="vertical-align:top;text-align:right;padding:0 0 10px">' . $right . '</td>'
             . '</tr></table>'
+            : '';
+        return $headerHtml
             . '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:0 0 12px"><tr>'
             . '<td style="vertical-align:middle"><span style="font-size:24px;font-weight:bold;color:#173f63">' . self::e($title) . '</span>'
             . ($meta !== '' ? '<div style="color:#43586b;font-size:13px;margin-top:2px">' . self::e($meta) . '</div>' : '')
@@ -836,7 +844,7 @@ class ZenxOrderPaymentsManager
      * or null when the order does not exist. $paymentNote is an optional
      * "payment just received" line (used by the Record Payment checkbox).
      */
-    public static function buildSalesReceipt($ordersId, $paymentNote = '')
+    public static function buildSalesReceipt($ordersId, $paymentNote = '', $withHeader = true)
     {
         self::ensureSchema();
         $ordersId = (int)$ordersId;
@@ -922,7 +930,7 @@ class ZenxOrderPaymentsManager
         $phone = self::storePhone();
         $html = self::brandHeaderHtml('Sales Receipt',
                 'Order #' . $ordersId . ($datePurchased !== '' ? ' - ' . $datePurchased : ''),
-                self::badgeHtml($balance))
+                self::badgeHtml($balance), $withHeader)
             . '<p style="margin:0 0 12px">Hello ' . self::e($o['customers_name']) . ',<br>'
             . 'Thank you for shopping with ' . self::e($store) . '. '
             . ($paymentNote !== '' ? self::e($paymentNote) . ' ' : '')
@@ -1002,7 +1010,7 @@ Payment method: " . $o['payment_method'] . "
         if ($idemKey !== '' && self::idemSeen($idemKey)) {
             return ['ok' => true, 'message' => 'Sales receipt already sent (duplicate submit ignored).'];
         }
-        $receipt = self::buildSalesReceipt($ordersId, $paymentNote);
+        $receipt = self::buildSalesReceipt($ordersId, $paymentNote, false); // core email shell adds header
         if ($receipt === null) {
             return ['ok' => false, 'message' => 'Order not found.'];
         }
@@ -1620,7 +1628,7 @@ Payment method: " . $o['payment_method'] . "
         $datePurchased = !empty($o['date_purchased']) ? date('F j, Y', strtotime($o['date_purchased'])) : '';
         $html = self::brandHeaderHtml('Invoice',
                 'Order #' . $ordersId . ($datePurchased !== '' ? ' - ' . $datePurchased : ''),
-                self::badgeHtml($balance))
+                self::badgeHtml($balance), false)
             . '<p style="margin:0 0 10px">Hello ' . self::e($o['customers_name']) . ',</p>'
             . '<p style="margin:0 0 12px">Attached is your invoice (PDF) for <strong>order #'
             . $ordersId . '</strong> from ' . self::e($store) . '. '
@@ -2143,7 +2151,7 @@ Payment method: " . $o['payment_method'] . "
             : 'Please allow 3-5 business days for the refund to appear, depending on your bank or PayPal.';
         $html = self::brandHeaderHtml($title, 'Order #' . $ordersId,
                 '<span style="display:inline-block;background:#173f63;color:#ffffff;font-weight:bold;padding:5px 14px;border-radius:999px;font-size:13px">'
-                . self::e($amt) . '</span>')
+                . self::e($amt) . '</span>', false)
             . '<p style="margin:0 0 12px">Hello ' . self::e($o->fields['customers_name']) . ',</p>'
             . '<div style="background:#eaf1f8;border-left:4px solid #173f63;border-radius:0 6px 6px 0;padding:12px 14px;margin:0 0 12px">'
             . 'We have ' . ($isVoid ? 'voided' : 'refunded') . ' <strong style="color:#173f63;font-size:16px">' . $amt
